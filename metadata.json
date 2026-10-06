@@ -1,0 +1,6 @@
+{
+  "name": "Aviator Crash - Provably Fair Real-Time Crash Game",
+  "description": "Production-grade Aviator-style crash game with server-authoritative round engine, provably fair HMAC verification, dual-panel betting, auto cashout, and append-only ledger.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,145 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile with balance, verification status, and responsible gambling settings",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 256 },
+        "displayName": { "type": "string", "maxLength": 64 },
+        "balance": { "type": "integer", "description": "Balance in integer cents. Client cannot write." },
+        "demoBalance": { "type": "integer", "description": "Play money balance in cents." },
+        "isRealMoney": { "type": "boolean" },
+        "isVerified": { "type": "boolean" },
+        "ageVerified": { "type": "boolean" },
+        "dateOfBirth": { "type": "string", "maxLength": 32 },
+        "kycStatus": { "type": "string", "enum": ["none", "pending", "verified", "rejected"] },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "selfExcludedUntil": { "type": "string", "description": "ISO timestamp for cooling-off" },
+        "dailyDepositLimit": { "type": "integer" },
+        "dailyLossLimit": { "type": "integer" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "balance", "demoBalance", "kycStatus", "role"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Immutable append-only ledger transaction entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["deposit", "withdrawal", "bet", "payout", "refund", "adjustment", "topup"] },
+        "amount": { "type": "integer", "description": "Integer minor units (cents)" },
+        "balanceAfter": { "type": "integer" },
+        "refId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "isDemo": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "type", "amount", "balanceAfter", "createdAt"]
+    },
+    "Round": {
+      "title": "Round",
+      "description": "Public crash game round document",
+      "type": "object",
+      "properties": {
+        "roundId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["scheduled", "betting", "flying", "crashed"] },
+        "bettingOpensAt": { "type": "integer", "description": "Epoch ms" },
+        "bettingClosesAt": { "type": "integer", "description": "Epoch ms" },
+        "startTime": { "type": "integer", "description": "Epoch ms flight starts" },
+        "crashTime": { "type": "integer", "description": "Epoch ms flight crashes" },
+        "crashPoint": { "type": "number", "description": "Revealed ONLY after status is crashed" },
+        "seedHash": { "type": "string", "maxLength": 128 },
+        "revealedSeed": { "type": "string", "maxLength": 128 },
+        "nonce": { "type": "integer" },
+        "totalBets": { "type": "integer" },
+        "totalWagered": { "type": "integer" },
+        "totalPayout": { "type": "integer" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["roundId", "status", "bettingOpensAt", "bettingClosesAt", "startTime", "seedHash", "nonce"]
+    },
+    "RoundSecret": {
+      "title": "RoundSecret",
+      "description": "Server-only private round crash point and seed",
+      "type": "object",
+      "properties": {
+        "roundId": { "type": "string", "maxLength": 128 },
+        "serverSeed": { "type": "string", "maxLength": 128 },
+        "crashPoint": { "type": "number" },
+        "nonce": { "type": "integer" }
+      },
+      "required": ["roundId", "serverSeed", "crashPoint", "nonce"]
+    },
+    "Bet": {
+      "title": "Bet",
+      "description": "Player bet record for a given round and panel",
+      "type": "object",
+      "properties": {
+        "betId": { "type": "string", "maxLength": 128 },
+        "roundId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 64 },
+        "panelIndex": { "type": "integer", "enum": [1, 2] },
+        "amount": { "type": "integer", "description": "Amount in cents" },
+        "autoCashout": { "type": "number" },
+        "status": { "type": "string", "enum": ["placed", "cashed_out", "lost", "refunded"] },
+        "cashedOutMultiplier": { "type": "number" },
+        "payoutAmount": { "type": "integer" },
+        "cashedOutAt": { "type": "integer" },
+        "isDemo": { "type": "boolean" },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["betId", "roundId", "userId", "panelIndex", "amount", "status", "createdAt"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Crypto deposit or withdrawal invoice",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["deposit", "withdrawal"] },
+        "status": { "type": "string", "enum": ["waiting", "confirming", "finished", "failed", "refunded", "pending_approval"] },
+        "amountCents": { "type": "integer" },
+        "coin": { "type": "string", "maxLength": 32 },
+        "network": { "type": "string", "maxLength": 32 },
+        "payAddress": { "type": "string", "maxLength": 256 },
+        "txHash": { "type": "string", "maxLength": 256 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["paymentId", "userId", "type", "status", "amountCents", "coin", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profile with balance. Readable by owner, modified only by server."
+    },
+    "/ledger/{entryId}": {
+      "schema": "LedgerEntry",
+      "description": "Immutable ledger transactions. Readable by owner, written only by server."
+    },
+    "/rounds/{roundId}": {
+      "schema": "Round",
+      "description": "Public game rounds. Readable by everyone, written only by server."
+    },
+    "/roundSecrets/{roundId}": {
+      "schema": "RoundSecret",
+      "description": "Server-only private crashPoint and seed. No client access."
+    },
+    "/bets/{betId}": {
+      "schema": "Bet",
+      "description": "Bet records. Readable by owner or round participants, written only by server."
+    },
+    "/payments/{paymentId}": {
+      "schema": "Payment",
+      "description": "Payment records. Readable by owner, written only by server."
+    }
+  }
+}

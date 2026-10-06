@@ -1,0 +1,93 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Users collection:
+    // Users can read only their own profile.
+    // Client write is blocked (all balance, role, and kyc changes handled server-side).
+    // An authenticated user can update only cosmetic non-financial fields like displayName, within strict boundaries.
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      // Only server modifies balance and ledger. Users can update harmless preferences.
+      allow update: if isOwner(userId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 64
+        && request.resource.data.balance == resource.data.balance
+        && request.resource.data.demoBalance == resource.data.demoBalance
+        && request.resource.data.role == resource.data.role;
+      allow create, delete: if false;
+    }
+
+    // Ledger collection:
+    // Append-only financial ledger.
+    // Clients can NEVER create, update, or delete ledger entries.
+    // Clients can only list/get their own ledger entries.
+    match /ledger/{entryId} {
+      allow get: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    // Rounds collection:
+    // Public round states (scheduled, betting, flying, crashed).
+    // Readable by all users.
+    // Client writes are FORBIDDEN (managed strictly by server engine).
+    match /rounds/{roundId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // RoundSecrets collection:
+    // Contains unrevealed serverSeed, crashPoint, and hash source.
+    // ABSOLUTELY NO CLIENT ACCESS (read or write).
+    match /roundSecrets/{roundId} {
+      allow read, write: if false;
+    }
+
+    // Bets collection:
+    // Bets are created, settled, and cashed out exclusively by server transactions.
+    // Users can read their own bets or public live bets for the current round (where masked).
+    match /bets/{betId} {
+      allow get: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn();
+      allow write: if false;
+    }
+
+    // Payments collection:
+    // Deposit invoices and withdrawal requests.
+    // Read only by owner. Write ONLY by server.
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    // Admin collection:
+    // Only accessible by verified admin UID
+    match /admins/{adminId} {
+      allow read, write: if isAdmin();
+    }
+  }
+}
