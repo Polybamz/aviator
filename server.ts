@@ -62,37 +62,86 @@ function cleanEnvVal(val?: string): string {
   return trimmed;
 }
 
+function sanitizeKvUrl(rawUrl: string): string {
+  let u = cleanEnvVal(rawUrl);
+  // Handle accidental "KEY=value" paste inside value field
+  const eqMatch = u.match(/^[A-Z0-9_]+=(.+)$/);
+  if (eqMatch) {
+    u = cleanEnvVal(eqMatch[1]);
+  }
+  u = u.replace(/\/+$/, '');
+  if (u && !/^https?:\/\//i.test(u) && !/^rediss?:\/\//i.test(u) && u.includes('.')) {
+    u = `https://${u}`;
+  }
+  return u;
+}
+
+function sanitizeKvToken(rawTok?: string): string {
+  let t = cleanEnvVal(rawTok);
+  const eqMatch = t.match(/^[A-Z0-9_]+=(.+)$/);
+  if (eqMatch) {
+    t = cleanEnvVal(eqMatch[1]);
+  }
+  return t;
+}
+
 // Optional Serverless Persistence (Vercel KV / Upstash Redis REST, including custom Vercel prefixes)
-function resolveKvConfig(): { url: string; token: string } {
-  const directUrl = cleanEnvVal(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL);
-  const directToken = cleanEnvVal(process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN);
+function resolveKvConfig(): { url: string; token: string; source: string } {
+  const directUrl = sanitizeKvUrl(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '');
+  const directToken = sanitizeKvToken(process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN);
   if (directUrl && directToken) {
-    return { url: directUrl.replace(/\/+$/, ''), token: directToken };
+    return {
+      url: directUrl,
+      token: directToken,
+      source: process.env.KV_REST_API_URL ? 'KV_REST_API_*' : 'UPSTASH_REDIS_REST_*',
+    };
   }
   for (const [key, val] of Object.entries(process.env)) {
-    const cleanedUrl = cleanEnvVal(val);
+    const cleanedUrl = sanitizeKvUrl(val || '');
     if (!cleanedUrl) continue;
     if (key.endsWith('_KV_REST_API_URL')) {
       const tokenKey = key.replace(/_KV_REST_API_URL$/, '_KV_REST_API_TOKEN');
-      const cleanedTok = cleanEnvVal(process.env[tokenKey]);
-      if (cleanedTok) return { url: cleanedUrl.replace(/\/+$/, ''), token: cleanedTok };
+      const cleanedTok = sanitizeKvToken(process.env[tokenKey]);
+      if (cleanedTok) return { url: cleanedUrl, token: cleanedTok, source: key };
     }
     if (key.endsWith('_UPSTASH_REDIS_REST_URL')) {
       const tokenKey = key.replace(/_UPSTASH_REDIS_REST_URL$/, '_UPSTASH_REDIS_REST_TOKEN');
-      const cleanedTok = cleanEnvVal(process.env[tokenKey]);
-      if (cleanedTok) return { url: cleanedUrl.replace(/\/+$/, ''), token: cleanedTok };
+      const cleanedTok = sanitizeKvToken(process.env[tokenKey]);
+      if (cleanedTok) return { url: cleanedUrl, token: cleanedTok, source: key };
     }
   }
-  return { url: '', token: '' };
+  return { url: '', token: '', source: '' };
 }
 
-const { url: KV_REST_URL, token: KV_REST_TOKEN } = resolveKvConfig();
+const { url: KV_REST_URL, token: KV_REST_TOKEN, source: KV_SOURCE } = resolveKvConfig();
 const HAS_KV = Boolean(KV_REST_URL && KV_REST_TOKEN);
 const ENV_SESSION_SECRET = cleanEnvVal(process.env.SESSION_SECRET);
-let kvPingCache: { checkedAt: number; ok: boolean } | null = null;
+let kvPingCache: { checkedAt: number; ok: boolean; writable: boolean; error: string | null } | null = null;
+let lastKvError: string | null = null;
+
+function validateKvUrlFormat(): string | null {
+  if (!KV_REST_URL) return 'KV REST URL is empty.';
+  if (/^rediss?:\/\//i.test(KV_REST_URL)) {
+    return 'KV_REST_API_URL starts with redis:// (TCP). Replace it with the https:// REST URL from your Upstash/Vercel KV dashboard.';
+  }
+  try {
+    const parsed = new URL(KV_REST_URL);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return `Unsupported KV URL protocol (${parsed.protocol}). Expected https://.`;
+    }
+  } catch {
+    return 'KV_REST_API_URL is not a valid URL. Expected https://<endpoint>.upstash.io';
+  }
+  return null;
+}
 
 async function kvCmd<T = unknown>(...args: (string | number)[]): Promise<T | null> {
   if (!HAS_KV) return null;
+  const formatErr = validateKvUrlFormat();
+  if (formatErr) {
+    lastKvError = formatErr;
+    return null;
+  }
   try {
     const res = await fetch(KV_REST_URL, {
       method: 'POST',
@@ -102,25 +151,58 @@ async function kvCmd<T = unknown>(...args: (string | number)[]): Promise<T | nul
       },
       body: JSON.stringify(args),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const text = await res.text();
+        if (text) {
+          try {
+            const parsed = JSON.parse(text) as { error?: string; message?: string };
+            detail = `HTTP ${res.status}: ${parsed.error || parsed.message || text.slice(0, 120)}`;
+          } catch {
+            detail = `HTTP ${res.status}: ${text.slice(0, 120)}`;
+          }
+        }
+      } catch {
+        // Ignore body parse failure
+      }
+      lastKvError = detail;
+      return null;
+    }
     const json = (await res.json()) as { result?: T; error?: string };
-    if (json.error) return null;
+    if (json.error) {
+      lastKvError = `Redis error: ${json.error}`;
+      return null;
+    }
+    lastKvError = null;
     return json.result ?? null;
-  } catch {
+  } catch (err: unknown) {
+    lastKvError = err instanceof Error ? err.message : 'Network error connecting to KV REST API';
     return null;
   }
 }
 
-async function kvPingOk(): Promise<boolean> {
-  if (!HAS_KV) return false;
+async function kvHealthCheck(): Promise<{ ok: boolean; writable: boolean; error: string | null }> {
+  if (!HAS_KV) return { ok: false, writable: false, error: 'KV env vars missing' };
   const now = Date.now();
   if (kvPingCache && now - kvPingCache.checkedAt < 10000) {
-    return kvPingCache.ok;
+    return { ok: kvPingCache.ok, writable: kvPingCache.writable, error: kvPingCache.error };
   }
   const pong = await kvCmd<string>('PING');
   const ok = pong === 'PONG';
-  kvPingCache = { checkedAt: now, ok };
-  return ok;
+  let writable = false;
+  if (ok) {
+    const setRes = await kvCmd<string>('SET', 'aviator:health_check', String(now), 'EX', 60);
+    writable = setRes === 'OK';
+  }
+  const err = lastKvError;
+  kvPingCache = { checkedAt: now, ok, writable, error: err };
+  return { ok, writable, error: err };
+}
+
+async function kvPingOk(): Promise<boolean> {
+  const health = await kvHealthCheck();
+  return health.ok && health.writable;
 }
 
 async function kvGetJson<T>(key: string): Promise<T | null> {
@@ -459,12 +541,16 @@ async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise
   if (HAS_KV) {
     const userOk = await kvSetJson(`aviator:user:${user.uid}`, user);
     if (!userOk) {
-      throw new Error('Failed to write account to KV/Redis storage. Verify KV_REST_API_URL and KV_REST_API_TOKEN.');
+      throw new Error(
+        `Failed to write account to KV/Redis storage (${KV_SOURCE || 'KV'}: ${lastKvError || 'unknown error'}). Verify KV_REST_API_URL and KV_REST_API_TOKEN (must be read/write token, not read-only).`
+      );
     }
     if (passwordHash) {
       const credOk = await kvSetJson(`aviator:cred:${normalizedEmail}`, { uid: user.uid, passwordHash });
       if (!credOk) {
-        throw new Error('Failed to write credentials to KV/Redis storage.');
+        throw new Error(
+          `Failed to write credentials to KV/Redis storage (${lastKvError || 'unknown error'}).`
+        );
       }
     }
     if (user.phone) {
@@ -1641,7 +1727,7 @@ app.get('/api/auth/status', async (_req: Request, res: Response) => {
   const isVercel = Boolean(process.env.VERCEL);
   const hasSessionSecret = Boolean(ENV_SESSION_SECRET);
   const hasRedisTcpOnly = Boolean(process.env.REDIS_URL && !HAS_KV);
-  const kvReachable = HAS_KV ? await kvPingOk() : false;
+  const health = HAS_KV ? await kvHealthCheck() : { ok: false, writable: false, error: null };
 
   let issue: string | null = null;
   if (hasRedisTcpOnly) {
@@ -1650,23 +1736,28 @@ app.get('/api/auth/status', async (_req: Request, res: Response) => {
   } else if (isVercel && !HAS_KV) {
     issue =
       'KV_REST_API_URL and KV_REST_API_TOKEN (or UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN) are missing in Vercel Environment Variables. Note: .env.example is only a template and is not loaded at runtime.';
-  } else if (HAS_KV && !kvReachable) {
+  } else if (HAS_KV && !health.ok) {
     issue =
-      'KV REST credentials are present, but Redis did not answer PING. Check KV_REST_API_URL and KV_REST_API_TOKEN in Environment Variables (no extra quotes or typos).';
+      `KV connection failed (${KV_SOURCE || 'KV'}): ${health.error || 'Redis did not answer PING'}. Check KV_REST_API_URL (https://...) and KV_REST_API_TOKEN.`;
+  } else if (HAS_KV && !health.writable) {
+    issue =
+      `KV is read-only or write failed (${KV_SOURCE || 'KV'}): ${health.error || 'SET denied'}. Make sure KV_REST_API_TOKEN is the read/write token, not the read-only token.`;
   } else if (isVercel && !hasSessionSecret) {
     issue =
       'SESSION_SECRET is not set in Vercel Environment Variables (not .env.example). Add SESSION_SECRET and redeploy so sessions verify across all servers.';
   }
 
   const persistenceConfigured = isVercel
-    ? HAS_KV && kvReachable
-    : !HAS_KV || kvReachable;
+    ? HAS_KV && health.ok && health.writable
+    : !HAS_KV || (health.ok && health.writable);
 
   res.json({
     persistenceConfigured,
     hasSessionSecret,
     hasKvEnv: HAS_KV,
-    kvReachable,
+    kvReachable: health.ok,
+    kvWritable: health.writable,
+    kvError: health.error,
     issue,
   });
 });
