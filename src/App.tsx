@@ -172,7 +172,7 @@ export default function App() {
         let message = 'Your session expired or could not be verified across servers. Please sign in again.';
         try {
           const errData = await res.json();
-          if (errData?.code === 'PERSISTENCE_NOT_CONFIGURED' && errData?.error) {
+          if (errData?.error) {
             message = errData.error;
           }
         } catch {

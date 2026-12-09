@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express, { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -49,10 +50,46 @@ app.use((req, res, next) => {
   next();
 });
 
-// Optional Serverless Persistence (Vercel KV / Upstash Redis REST)
-const KV_REST_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
-const KV_REST_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+function cleanEnvVal(val?: string): string {
+  if (!val) return '';
+  let trimmed = val.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+// Optional Serverless Persistence (Vercel KV / Upstash Redis REST, including custom Vercel prefixes)
+function resolveKvConfig(): { url: string; token: string } {
+  const directUrl = cleanEnvVal(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL);
+  const directToken = cleanEnvVal(process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN);
+  if (directUrl && directToken) {
+    return { url: directUrl.replace(/\/+$/, ''), token: directToken };
+  }
+  for (const [key, val] of Object.entries(process.env)) {
+    const cleanedUrl = cleanEnvVal(val);
+    if (!cleanedUrl) continue;
+    if (key.endsWith('_KV_REST_API_URL')) {
+      const tokenKey = key.replace(/_KV_REST_API_URL$/, '_KV_REST_API_TOKEN');
+      const cleanedTok = cleanEnvVal(process.env[tokenKey]);
+      if (cleanedTok) return { url: cleanedUrl.replace(/\/+$/, ''), token: cleanedTok };
+    }
+    if (key.endsWith('_UPSTASH_REDIS_REST_URL')) {
+      const tokenKey = key.replace(/_UPSTASH_REDIS_REST_URL$/, '_UPSTASH_REDIS_REST_TOKEN');
+      const cleanedTok = cleanEnvVal(process.env[tokenKey]);
+      if (cleanedTok) return { url: cleanedUrl.replace(/\/+$/, ''), token: cleanedTok };
+    }
+  }
+  return { url: '', token: '' };
+}
+
+const { url: KV_REST_URL, token: KV_REST_TOKEN } = resolveKvConfig();
 const HAS_KV = Boolean(KV_REST_URL && KV_REST_TOKEN);
+const ENV_SESSION_SECRET = cleanEnvVal(process.env.SESSION_SECRET);
+let kvPingCache: { checkedAt: number; ok: boolean } | null = null;
 
 async function kvCmd<T = unknown>(...args: (string | number)[]): Promise<T | null> {
   if (!HAS_KV) return null;
@@ -66,11 +103,24 @@ async function kvCmd<T = unknown>(...args: (string | number)[]): Promise<T | nul
       body: JSON.stringify(args),
     });
     if (!res.ok) return null;
-    const json = (await res.json()) as { result?: T };
+    const json = (await res.json()) as { result?: T; error?: string };
+    if (json.error) return null;
     return json.result ?? null;
   } catch {
     return null;
   }
+}
+
+async function kvPingOk(): Promise<boolean> {
+  if (!HAS_KV) return false;
+  const now = Date.now();
+  if (kvPingCache && now - kvPingCache.checkedAt < 10000) {
+    return kvPingCache.ok;
+  }
+  const pong = await kvCmd<string>('PING');
+  const ok = pong === 'PONG';
+  kvPingCache = { checkedAt: now, ok };
+  return ok;
 }
 
 async function kvGetJson<T>(key: string): Promise<T | null> {
@@ -83,13 +133,12 @@ async function kvGetJson<T>(key: string): Promise<T | null> {
   }
 }
 
-async function kvSetJson(key: string, value: unknown, ttlSeconds?: number): Promise<void> {
+async function kvSetJson(key: string, value: unknown, ttlSeconds?: number): Promise<boolean> {
   const serialized = JSON.stringify(value);
-  if (ttlSeconds) {
-    await kvCmd('SET', key, serialized, 'EX', ttlSeconds);
-  } else {
-    await kvCmd('SET', key, serialized);
-  }
+  const res = ttlSeconds
+    ? await kvCmd<string>('SET', key, serialized, 'EX', ttlSeconds)
+    : await kvCmd<string>('SET', key, serialized);
+  return res === 'OK';
 }
 
 // Password Hashing & Session Management
@@ -122,8 +171,8 @@ const LOCAL_STORE_PATH = path.resolve(LOCAL_DATA_DIR, 'local-store.json');
 const USE_LOCAL_DISK = !HAS_KV && !process.env.VERCEL;
 
 let cachedSessionSecret =
-  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-let sessionSecretSyncedFromKv = Boolean(process.env.SESSION_SECRET) || !HAS_KV;
+  ENV_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+let sessionSecretSyncedFromKv = Boolean(ENV_SESSION_SECRET) || !HAS_KV;
 
 interface LocalStoreSnapshot {
   sessionSecret?: string;
@@ -339,7 +388,7 @@ function hydrateLocalStore(): void {
     if (!fs.existsSync(LOCAL_STORE_PATH)) return;
     const raw = fs.readFileSync(LOCAL_STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as LocalStoreSnapshot;
-    if (parsed.sessionSecret && !process.env.SESSION_SECRET) {
+    if (parsed.sessionSecret && !ENV_SESSION_SECRET) {
       cachedSessionSecret = parsed.sessionSecret;
     }
     if (Array.isArray(parsed.users)) {
@@ -376,7 +425,11 @@ function hydrateLocalStore(): void {
 
 async function loadUserById(uid: string): Promise<UserProfile | null> {
   if (HAS_KV) {
-    const remote = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
+    let remote = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
+    if (!remote) {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      remote = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
+    }
     if (remote) {
       users.set(uid, remote);
       return remote;
@@ -393,6 +446,10 @@ async function loadUserById(uid: string): Promise<UserProfile | null> {
   return users.get(uid) || null;
 }
 
+function normalizePhoneDigits(phone: string): string {
+  return phone.replace(/\D/g, '');
+}
+
 async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise<void> {
   users.set(user.uid, user);
   const normalizedEmail = user.email.toLowerCase().trim();
@@ -400,12 +457,22 @@ async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise
     userCredentials.set(normalizedEmail, { uid: user.uid, passwordHash });
   }
   if (HAS_KV) {
-    await kvSetJson(`aviator:user:${user.uid}`, user);
+    const userOk = await kvSetJson(`aviator:user:${user.uid}`, user);
+    if (!userOk) {
+      throw new Error('Failed to write account to KV/Redis storage. Verify KV_REST_API_URL and KV_REST_API_TOKEN.');
+    }
     if (passwordHash) {
-      await kvSetJson(`aviator:cred:${normalizedEmail}`, { uid: user.uid, passwordHash });
+      const credOk = await kvSetJson(`aviator:cred:${normalizedEmail}`, { uid: user.uid, passwordHash });
+      if (!credOk) {
+        throw new Error('Failed to write credentials to KV/Redis storage.');
+      }
     }
     if (user.phone) {
       await kvCmd('SET', `aviator:phone:${user.phone.trim()}`, user.uid);
+      const digits = normalizePhoneDigits(user.phone);
+      if (digits.length >= 6) {
+        await kvCmd('SET', `aviator:phone_digits:${digits}`, user.uid);
+      }
     }
   } else {
     persistLocalStore();
@@ -413,9 +480,13 @@ async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise
 }
 
 async function findUserByIdentifier(identifier: string): Promise<{ user: UserProfile; passwordHash: string } | null> {
-  const normalized = identifier.toLowerCase().trim();
+  const trimmed = identifier.trim();
+  const normalized = trimmed.toLowerCase();
+  const digits = normalizePhoneDigits(trimmed);
+  const looksLikePhone = !trimmed.includes('@') && digits.length >= 6 && /^[\d+\s().-]+$/.test(trimmed);
+
   if (HAS_KV) {
-    if (normalized === 'pilot@aviator.casino' || identifier.trim() === '+233241234567') {
+    if (normalized === 'pilot@aviator.casino' || trimmed === '+233241234567' || digits === '233241234567') {
       await ensureDemoPilotSeededInKv();
     }
 
@@ -429,8 +500,10 @@ async function findUserByIdentifier(identifier: string): Promise<{ user: UserPro
       }
     }
 
-    // Lookup by phone in KV
-    const phoneUid = await kvCmd<string | null>('GET', `aviator:phone:${identifier.trim()}`);
+    // Lookup by exact phone or normalized digits in KV
+    const phoneUid =
+      (await kvCmd<string | null>('GET', `aviator:phone:${trimmed}`)) ||
+      (looksLikePhone ? await kvCmd<string | null>('GET', `aviator:phone_digits:${digits}`) : null);
     if (phoneUid) {
       const user = await loadUserById(phoneUid);
       if (user) {
@@ -445,8 +518,17 @@ async function findUserByIdentifier(identifier: string): Promise<{ user: UserPro
     }
   }
 
+  const strippedLeadingZero = digits.replace(/^0+/, '');
   for (const u of users.values()) {
-    if (u.email.toLowerCase() === normalized || (u.phone && u.phone.trim() === identifier.trim())) {
+    const emailMatch = u.email.toLowerCase() === normalized;
+    const phoneDigits = u.phone ? normalizePhoneDigits(u.phone) : '';
+    const phoneMatch =
+      Boolean(u.phone && u.phone.trim() === trimmed) ||
+      (looksLikePhone &&
+        Boolean(phoneDigits) &&
+        (phoneDigits === digits ||
+          (strippedLeadingZero.length >= 7 && phoneDigits.endsWith(strippedLeadingZero))));
+    if (emailMatch || phoneMatch) {
       const cred = userCredentials.get(u.email.toLowerCase());
       if (cred) return { user: u, passwordHash: cred.passwordHash };
     }
@@ -562,12 +644,13 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     if (!session || session.expiresAt < Date.now()) {
       if (sessions.has(token)) sessions.delete(token);
       clearSessionCookie(req, res);
-      const missingVercelPersistence = Boolean(process.env.VERCEL && !HAS_KV);
+      const missingKv = Boolean(process.env.VERCEL && !HAS_KV);
+      const missingSecretOnVercel = Boolean(process.env.VERCEL && !ENV_SESSION_SECRET && !HAS_KV);
       res.status(401).json({
-        error: missingVercelPersistence
-          ? 'Multi-server persistence is not configured on this Vercel deployment yet. Connect Upstash Redis / Vercel KV and set SESSION_SECRET to keep sessions across servers.'
-          : 'Session expired or invalid. Please sign in again.',
-        code: missingVercelPersistence ? 'PERSISTENCE_NOT_CONFIGURED' : 'SESSION_INVALID',
+        error: missingKv || missingSecretOnVercel
+          ? 'Server environment variables are not active on this deployment yet. Add KV_REST_API_URL, KV_REST_API_TOKEN, and SESSION_SECRET in Vercel Project Settings -> Environment Variables (not .env.example) and redeploy.'
+          : 'Your session expired or could not be verified across servers. Please sign in again.',
+        code: missingKv || missingSecretOnVercel ? 'PERSISTENCE_NOT_CONFIGURED' : 'SESSION_INVALID',
       });
       return;
     }
@@ -576,12 +659,15 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     if (!user) {
       sessions.delete(token);
       clearSessionCookie(req, res);
-      const missingVercelPersistence = Boolean(process.env.VERCEL && !HAS_KV);
+      const missingKv = Boolean(process.env.VERCEL && !HAS_KV);
+      const kvUnreachable = HAS_KV ? !(await kvPingOk()) : false;
       res.status(401).json({
-        error: missingVercelPersistence
-          ? 'Multi-server persistence is not configured on this Vercel deployment yet. Connect Upstash Redis / Vercel KV and set SESSION_SECRET to keep accounts across servers.'
-          : 'Account not found. Please sign in again.',
-        code: missingVercelPersistence ? 'PERSISTENCE_NOT_CONFIGURED' : 'ACCOUNT_NOT_FOUND',
+        error: missingKv
+          ? 'Cloud storage (KV_REST_API_URL / KV_REST_API_TOKEN) is not configured in Vercel Environment Variables yet, so sessions cannot stay verified across servers.'
+          : kvUnreachable
+          ? 'Could not reach Upstash Redis / Vercel KV while verifying your session. Check KV_REST_API_URL and KV_REST_API_TOKEN.'
+          : 'Account not found in database. Please sign in again.',
+        code: missingKv || kvUnreachable ? 'PERSISTENCE_NOT_CONFIGURED' : 'ACCOUNT_NOT_FOUND',
       });
       return;
     }
@@ -1525,7 +1611,14 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     updatedAt: new Date().toISOString(),
   };
 
-  await saveUserRecord(newUser, passwordHash);
+  try {
+    await saveUserRecord(newUser, passwordHash);
+  } catch (err: unknown) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : 'Unable to persist account to storage.',
+    });
+    return;
+  }
 
   // Initial demo balance ledger entry
   await appendLedgerEntry({
@@ -1544,6 +1637,40 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
   res.json({ success: true, user: newUser, token, expiresInMs: SESSION_TTL_MS });
 });
 
+app.get('/api/auth/status', async (_req: Request, res: Response) => {
+  const isVercel = Boolean(process.env.VERCEL);
+  const hasSessionSecret = Boolean(ENV_SESSION_SECRET);
+  const hasRedisTcpOnly = Boolean(process.env.REDIS_URL && !HAS_KV);
+  const kvReachable = HAS_KV ? await kvPingOk() : false;
+
+  let issue: string | null = null;
+  if (hasRedisTcpOnly) {
+    issue =
+      'Found REDIS_URL, but serverless needs REST credentials (KV_REST_API_URL + KV_REST_API_TOKEN or UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN) in Vercel Environment Variables.';
+  } else if (isVercel && !HAS_KV) {
+    issue =
+      'KV_REST_API_URL and KV_REST_API_TOKEN (or UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN) are missing in Vercel Environment Variables. Note: .env.example is only a template and is not loaded at runtime.';
+  } else if (HAS_KV && !kvReachable) {
+    issue =
+      'KV REST credentials are present, but Redis did not answer PING. Check KV_REST_API_URL and KV_REST_API_TOKEN in Environment Variables (no extra quotes or typos).';
+  } else if (isVercel && !hasSessionSecret) {
+    issue =
+      'SESSION_SECRET is not set in Vercel Environment Variables (not .env.example). Add SESSION_SECRET and redeploy so sessions verify across all servers.';
+  }
+
+  const persistenceConfigured = isVercel
+    ? HAS_KV && kvReachable
+    : !HAS_KV || kvReachable;
+
+  res.json({
+    persistenceConfigured,
+    hasSessionSecret,
+    hasKvEnv: HAS_KV,
+    kvReachable,
+    issue,
+  });
+});
+
 const LoginSchema = z.object({
   identifier: z.string().min(3, 'Email or phone required'),
   password: z.string().min(3, 'Password required'),
@@ -1559,7 +1686,13 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 
   const found = await findUserByIdentifier(identifier);
   if (!found) {
-    res.status(401).json({ error: 'Account not found. Please create an account first.' });
+    const missingVercelPersistence = Boolean(process.env.VERCEL && !HAS_KV);
+    res.status(401).json({
+      error: missingVercelPersistence
+        ? 'Account not found. Cloud storage (Upstash Redis / Vercel KV) is not connected on this Vercel deployment yet, so accounts created on serverless servers are temporary.'
+        : 'Account not found. Please create an account first.',
+      code: missingVercelPersistence ? 'PERSISTENCE_NOT_CONFIGURED' : 'ACCOUNT_NOT_FOUND',
+    });
     return;
   }
 

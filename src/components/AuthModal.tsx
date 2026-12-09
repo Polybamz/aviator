@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Zap,
@@ -52,6 +52,27 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [persistenceConfigured, setPersistenceConfigured] = useState<boolean>(true);
+  const [persistenceIssue, setPersistenceIssue] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    fetch('/api/auth/status', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.persistenceConfigured === 'boolean') {
+          setPersistenceConfigured(data.persistenceConfigured);
+          setPersistenceIssue(typeof data.issue === 'string' ? data.issue : null);
+        }
+      })
+      .catch(() => {
+        // Ignore transient check errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -215,6 +236,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <span>Sign In</span>
           </button>
         </div>
+
+        {/* Cloud Persistence Warning (Vercel without KV) */}
+        {!persistenceConfigured && !notice && !error && (
+          <div className="mb-4 p-3 bg-amber-950/50 border border-amber-600/40 rounded-xl text-amber-200 text-xs">
+            {persistenceIssue ||
+              'Cloud storage (Upstash Redis / Vercel KV) is not connected on this deployment yet, so newly created accounts cannot be saved across servers.'}
+          </div>
+        )}
 
         {/* Session / Notice Alert */}
         {notice && !error && (
