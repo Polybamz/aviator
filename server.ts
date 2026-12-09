@@ -33,6 +33,7 @@ app.use((req, res, next) => {
       const parsed = new URL(origin);
       if (parsed.host === host) {
         res.header('Access-Control-Allow-Origin', origin);
+        res.header('Access-Control-Allow-Credentials', 'true');
         res.header('Vary', 'Origin');
         res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
         res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
@@ -113,10 +114,93 @@ interface SessionRecord {
   expiresAt: number;
 }
 
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+const SESSION_COOKIE_NAME = 'aviator_session';
+const LOCAL_DATA_DIR = path.resolve(__dirname, '.data');
+const LOCAL_STORE_PATH = path.resolve(LOCAL_DATA_DIR, 'local-store.json');
+const USE_LOCAL_DISK = !HAS_KV && !process.env.VERCEL;
+
 let cachedSessionSecret =
   process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 let sessionSecretSyncedFromKv = Boolean(process.env.SESSION_SECRET) || !HAS_KV;
+
+interface LocalStoreSnapshot {
+  sessionSecret?: string;
+  users?: UserProfile[];
+  credentials?: Array<{ email: string; uid?: string; passwordHash: string }>;
+  ledger?: LedgerEntryDoc[];
+  bets?: BetDoc[];
+  revokedTokens?: string[];
+}
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string') {
+    return proto.split(',')[0].trim().toLowerCase() === 'https';
+  }
+  return false;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${SESSION_TTL_SECONDS}`,
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function isSameOriginRequest(req: Request): boolean {
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  if (!origin || !host) return false;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
 
 async function getSessionSecret(): Promise<string> {
   if (sessionSecretSyncedFromKv) return cachedSessionSecret;
@@ -129,9 +213,12 @@ async function getSessionSecret(): Promise<string> {
   const candidate = crypto.randomBytes(32).toString('hex');
   await kvCmd('SET', 'aviator:session_secret', candidate, 'NX');
   const confirmed = await kvCmd<string | null>('GET', 'aviator:session_secret');
-  cachedSessionSecret = confirmed || candidate;
-  sessionSecretSyncedFromKv = true;
-  return cachedSessionSecret;
+  if (confirmed && typeof confirmed === 'string') {
+    cachedSessionSecret = confirmed;
+    sessionSecretSyncedFromKv = true;
+    return cachedSessionSecret;
+  }
+  return candidate;
 }
 
 const sessions = new Map<string, SessionRecord>();
@@ -194,13 +281,17 @@ async function revokeSessionToken(token: string): Promise<void> {
   revokedTokens.add(token);
   if (HAS_KV) {
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-    await kvCmd('SET', `aviator:revoked:${tokenHash}`, '1', 'EX', 86400);
+    await kvCmd('SET', `aviator:revoked:${tokenHash}`, '1', 'EX', SESSION_TTL_SECONDS);
+  } else {
+    persistLocalStore();
   }
 }
 
 interface AuthenticatedRequest extends Request {
   authUser?: UserProfile;
   authToken?: string;
+  authExpiresAt?: number;
+  authenticatedViaCookie?: boolean;
 }
 
 // In-Memory Data Store (Acts as primary in local Node and L1 cache when KV is enabled)
@@ -215,16 +306,91 @@ const idempotencyKeys = new Set<string>();
 const userLastBetTime = new Map<string, number>();
 const userLastTopupTime = new Map<string, number>();
 
-async function loadUserById(uid: string): Promise<UserProfile | null> {
-  const mem = users.get(uid);
-  if (mem) return mem;
-  if (!HAS_KV) return null;
-  const remote = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
-  if (remote) {
-    users.set(uid, remote);
-    return remote;
+function persistLocalStore(): void {
+  if (!USE_LOCAL_DISK) return;
+  try {
+    if (!fs.existsSync(LOCAL_DATA_DIR)) {
+      fs.mkdirSync(LOCAL_DATA_DIR, { recursive: true });
+    }
+    const humanBets = Array.from(bets.values())
+      .filter(b => !b.userId.startsWith('bot_'))
+      .slice(-500);
+    const snapshot: LocalStoreSnapshot = {
+      sessionSecret: cachedSessionSecret,
+      users: Array.from(users.values()),
+      credentials: Array.from(userCredentials.entries()).map(([email, cred]) => ({
+        email,
+        uid: cred.uid,
+        passwordHash: cred.passwordHash,
+      })),
+      ledger: ledger.slice(-500),
+      bets: humanBets,
+      revokedTokens: Array.from(revokedTokens).slice(-200),
+    };
+    fs.writeFileSync(LOCAL_STORE_PATH, JSON.stringify(snapshot), 'utf8');
+  } catch {
+    // Non-fatal in case disk is read-only
   }
-  return null;
+}
+
+function hydrateLocalStore(): void {
+  if (!USE_LOCAL_DISK) return;
+  try {
+    if (!fs.existsSync(LOCAL_STORE_PATH)) return;
+    const raw = fs.readFileSync(LOCAL_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as LocalStoreSnapshot;
+    if (parsed.sessionSecret && !process.env.SESSION_SECRET) {
+      cachedSessionSecret = parsed.sessionSecret;
+    }
+    if (Array.isArray(parsed.users)) {
+      for (const u of parsed.users) {
+        if (u?.uid) users.set(u.uid, u);
+      }
+    }
+    if (Array.isArray(parsed.credentials)) {
+      for (const c of parsed.credentials) {
+        if (c?.email && c?.passwordHash) {
+          userCredentials.set(c.email, { uid: c.uid, passwordHash: c.passwordHash });
+        }
+      }
+    }
+    if (Array.isArray(parsed.ledger)) {
+      for (const entry of parsed.ledger) {
+        if (entry?.id) ledger.push(entry);
+      }
+    }
+    if (Array.isArray(parsed.bets)) {
+      for (const b of parsed.bets) {
+        if (b?.betId) bets.set(b.betId, b);
+      }
+    }
+    if (Array.isArray(parsed.revokedTokens)) {
+      for (const t of parsed.revokedTokens) {
+        revokedTokens.add(t);
+      }
+    }
+  } catch {
+    // Ignore corrupted local snapshot
+  }
+}
+
+async function loadUserById(uid: string): Promise<UserProfile | null> {
+  if (HAS_KV) {
+    const remote = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
+    if (remote) {
+      users.set(uid, remote);
+      return remote;
+    }
+    if (uid === DEFAULT_DEMO_USER_ID) {
+      await ensureDemoPilotSeededInKv();
+      const seeded = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
+      if (seeded) {
+        users.set(uid, seeded);
+        return seeded;
+      }
+    }
+  }
+  return users.get(uid) || null;
 }
 
 async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise<void> {
@@ -241,41 +407,48 @@ async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise
     if (user.phone) {
       await kvCmd('SET', `aviator:phone:${user.phone.trim()}`, user.uid);
     }
+  } else {
+    persistLocalStore();
   }
 }
 
 async function findUserByIdentifier(identifier: string): Promise<{ user: UserProfile; passwordHash: string } | null> {
   const normalized = identifier.toLowerCase().trim();
+  if (HAS_KV) {
+    if (normalized === 'pilot@aviator.casino' || identifier.trim() === '+233241234567') {
+      await ensureDemoPilotSeededInKv();
+    }
+
+    // Lookup by email in KV first so multi-server balances stay current
+    const cred = await kvGetJson<{ uid: string; passwordHash: string }>(`aviator:cred:${normalized}`);
+    if (cred?.uid) {
+      const user = await loadUserById(cred.uid);
+      if (user) {
+        userCredentials.set(user.email.toLowerCase(), { uid: user.uid, passwordHash: cred.passwordHash });
+        return { user, passwordHash: cred.passwordHash };
+      }
+    }
+
+    // Lookup by phone in KV
+    const phoneUid = await kvCmd<string | null>('GET', `aviator:phone:${identifier.trim()}`);
+    if (phoneUid) {
+      const user = await loadUserById(phoneUid);
+      if (user) {
+        const phoneCred = await kvGetJson<{ uid: string; passwordHash: string }>(
+          `aviator:cred:${user.email.toLowerCase()}`
+        );
+        if (phoneCred) {
+          userCredentials.set(user.email.toLowerCase(), { uid: user.uid, passwordHash: phoneCred.passwordHash });
+          return { user, passwordHash: phoneCred.passwordHash };
+        }
+      }
+    }
+  }
+
   for (const u of users.values()) {
     if (u.email.toLowerCase() === normalized || (u.phone && u.phone.trim() === identifier.trim())) {
       const cred = userCredentials.get(u.email.toLowerCase());
       if (cred) return { user: u, passwordHash: cred.passwordHash };
-    }
-  }
-  if (!HAS_KV) return null;
-
-  // Lookup by email in KV
-  const cred = await kvGetJson<{ uid: string; passwordHash: string }>(`aviator:cred:${normalized}`);
-  if (cred?.uid) {
-    const user = await loadUserById(cred.uid);
-    if (user) {
-      userCredentials.set(user.email.toLowerCase(), { uid: user.uid, passwordHash: cred.passwordHash });
-      return { user, passwordHash: cred.passwordHash };
-    }
-  }
-
-  // Lookup by phone in KV
-  const phoneUid = await kvCmd<string | null>('GET', `aviator:phone:${identifier.trim()}`);
-  if (phoneUid) {
-    const user = await loadUserById(phoneUid);
-    if (user) {
-      const phoneCred = await kvGetJson<{ uid: string; passwordHash: string }>(
-        `aviator:cred:${user.email.toLowerCase()}`
-      );
-      if (phoneCred) {
-        userCredentials.set(user.email.toLowerCase(), { uid: user.uid, passwordHash: phoneCred.passwordHash });
-        return { user, passwordHash: phoneCred.passwordHash };
-      }
     }
   }
   return null;
@@ -287,6 +460,8 @@ async function appendLedgerEntry(entry: LedgerEntryDoc): Promise<void> {
     const existing = (await kvGetJson<LedgerEntryDoc[]>(`aviator:ledger:${entry.userId}`)) || [];
     const updated = [entry, ...existing].slice(0, 100);
     await kvSetJson(`aviator:ledger:${entry.userId}`, updated);
+  } else {
+    persistLocalStore();
   }
 }
 
@@ -304,7 +479,7 @@ async function loadUserLedger(uid: string): Promise<LedgerEntryDoc[]> {
 async function saveBetRecord(bet: BetDoc): Promise<void> {
   bets.set(bet.betId, bet);
   if (HAS_KV) {
-    await kvSetJson(`aviator:bet:${bet.betId}`, bet, 86400);
+    await kvSetJson(`aviator:bet:${bet.betId}`, bet, SESSION_TTL_SECONDS);
     const userBets = (await kvGetJson<BetDoc[]>(`aviator:user_bets:${bet.userId}`)) || [];
     const idx = userBets.findIndex(b => b.betId === bet.betId);
     if (idx >= 0) userBets[idx] = bet;
@@ -316,6 +491,8 @@ async function saveBetRecord(bet: BetDoc): Promise<void> {
     if (rIdx >= 0) roundBets[rIdx] = bet;
     else roundBets.push(bet);
     await kvSetJson(`aviator:round_bets:${bet.roundId}`, roundBets, 3600);
+  } else {
+    persistLocalStore();
   }
 }
 
@@ -345,36 +522,77 @@ async function loadUserRecentBets(uid: string): Promise<BetDoc[]> {
 async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   try {
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    const bearerToken =
+      authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : null;
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
+    const token = bearerToken || cookieToken;
+    const authenticatedViaCookie = !bearerToken && Boolean(cookieToken);
+
+    if (!token) {
+      res.status(401).json({
+        error: 'Authentication required. Please sign in.',
+        code: 'AUTH_REQUIRED',
+      });
       return;
     }
 
-    const token = authHeader.slice('Bearer '.length).trim();
+    // CSRF protection for cookie-authenticated mutations
+    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
+    if (authenticatedViaCookie && isMutation) {
+      const hasCustomHeader = req.headers['x-requested-with'] === 'XMLHttpRequest';
+      if (!hasCustomHeader && !isSameOriginRequest(req)) {
+        res.status(403).json({ error: 'CSRF protection: missing request verification header.' });
+        return;
+      }
+    }
+
     if (await isTokenRevoked(token)) {
-      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      clearSessionCookie(req, res);
+      res.status(401).json({
+        error: 'Session expired or invalid. Please sign in again.',
+        code: 'SESSION_REVOKED',
+      });
       return;
     }
 
     const session = sessions.get(token) || (await verifySignedSessionToken(token));
     if (!session || session.expiresAt < Date.now()) {
       if (sessions.has(token)) sessions.delete(token);
-      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      clearSessionCookie(req, res);
+      const missingVercelPersistence = Boolean(process.env.VERCEL && !HAS_KV);
+      res.status(401).json({
+        error: missingVercelPersistence
+          ? 'Multi-server persistence is not configured on this Vercel deployment yet. Connect Upstash Redis / Vercel KV and set SESSION_SECRET to keep sessions across servers.'
+          : 'Session expired or invalid. Please sign in again.',
+        code: missingVercelPersistence ? 'PERSISTENCE_NOT_CONFIGURED' : 'SESSION_INVALID',
+      });
       return;
     }
 
     const user = await loadUserById(session.uid);
     if (!user) {
       sessions.delete(token);
-      res.status(401).json({ error: 'Account not found. Please sign in again.' });
+      clearSessionCookie(req, res);
+      const missingVercelPersistence = Boolean(process.env.VERCEL && !HAS_KV);
+      res.status(401).json({
+        error: missingVercelPersistence
+          ? 'Multi-server persistence is not configured on this Vercel deployment yet. Connect Upstash Redis / Vercel KV and set SESSION_SECRET to keep accounts across servers.'
+          : 'Account not found. Please sign in again.',
+        code: missingVercelPersistence ? 'PERSISTENCE_NOT_CONFIGURED' : 'ACCOUNT_NOT_FOUND',
+      });
       return;
     }
 
     req.authUser = user;
     req.authToken = token;
+    req.authExpiresAt = session.expiresAt;
+    req.authenticatedViaCookie = authenticatedViaCookie;
     next();
   } catch {
-    res.status(401).json({ error: 'Authentication verification failed.' });
+    res.status(401).json({ error: 'Authentication verification failed.', code: 'AUTH_ERROR' });
   }
 }
 
@@ -393,9 +611,8 @@ const REAL_MONEY_ENABLED = true; // Enabled for MoMo, OM, and Crypto deposits/wi
 // Default Demo Pilot ID (standard user role, only accessible by authenticating)
 const DEFAULT_DEMO_USER_ID = 'demo_pilot_01';
 
-// Seed initial demo pilot account on server boot
-function seedInitialDemoPilot() {
-  if (users.has(DEFAULT_DEMO_USER_ID)) return;
+function buildDefaultDemoPilot(): { user: UserProfile; passwordHash: string; ledgerEntries: LedgerEntryDoc[] } {
+  const nowIso = new Date().toISOString();
   const user: UserProfile = {
     uid: DEFAULT_DEMO_USER_ID,
     email: 'pilot@aviator.casino',
@@ -414,35 +631,73 @@ function seedInitialDemoPilot() {
     selfExcludedUntil: null,
     dailyDepositLimit: 100000,
     dailyLossLimit: 50000,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: nowIso,
+    updatedAt: nowIso,
   };
+  const passwordHash = hashPassword('pilot123');
+  const ledgerEntries: LedgerEntryDoc[] = [
+    {
+      id: `led_demo_genesis`,
+      userId: DEFAULT_DEMO_USER_ID,
+      type: 'topup',
+      amount: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
+      balanceAfter: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
+      refId: 'genesis_balance',
+      isDemo: true,
+      createdAt: nowIso,
+    },
+    {
+      id: `led_demo_welcome`,
+      userId: DEFAULT_DEMO_USER_ID,
+      type: 'deposit',
+      amount: 5000,
+      balanceAfter: 5000,
+      refId: 'welcome_momo_deposit',
+      isDemo: false,
+      createdAt: nowIso,
+    },
+  ];
+  return { user, passwordHash, ledgerEntries };
+}
+
+async function ensureDemoPilotSeededInKv(): Promise<void> {
+  if (!HAS_KV) return;
+  const existing = await kvGetJson<UserProfile>(`aviator:user:${DEFAULT_DEMO_USER_ID}`);
+  const existingCred = await kvGetJson<{ uid: string; passwordHash: string }>('aviator:cred:pilot@aviator.casino');
+  if (existing && existingCred) return;
+
+  const { user, passwordHash, ledgerEntries } = buildDefaultDemoPilot();
+  if (!existing) {
+    await kvCmd('SET', `aviator:user:${DEFAULT_DEMO_USER_ID}`, JSON.stringify(user), 'NX');
+  }
+  if (!existingCred) {
+    await kvCmd(
+      'SET',
+      'aviator:cred:pilot@aviator.casino',
+      JSON.stringify({ uid: user.uid, passwordHash }),
+      'NX'
+    );
+  }
+  await kvCmd('SET', 'aviator:phone:+233241234567', user.uid, 'NX');
+  const existingLedger = await kvGetJson<LedgerEntryDoc[]>(`aviator:ledger:${DEFAULT_DEMO_USER_ID}`);
+  if (!existingLedger) {
+    await kvSetJson(`aviator:ledger:${DEFAULT_DEMO_USER_ID}`, ledgerEntries);
+  }
+}
+
+// Seed initial demo pilot account on server boot (local memory when KV is not enabled)
+function seedInitialDemoPilot() {
+  if (HAS_KV || users.has(DEFAULT_DEMO_USER_ID)) return;
+  const { user, passwordHash, ledgerEntries } = buildDefaultDemoPilot();
   users.set(DEFAULT_DEMO_USER_ID, user);
   userCredentials.set(user.email.toLowerCase(), {
-    passwordHash: hashPassword('pilot123'),
+    uid: DEFAULT_DEMO_USER_ID,
+    passwordHash,
   });
-
-  ledger.push({
-    id: `led_${crypto.randomUUID()}`,
-    userId: DEFAULT_DEMO_USER_ID,
-    type: 'topup',
-    amount: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
-    balanceAfter: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
-    refId: 'genesis_balance',
-    isDemo: true,
-    createdAt: new Date().toISOString(),
-  });
-
-  ledger.push({
-    id: `led_${crypto.randomUUID()}`,
-    userId: DEFAULT_DEMO_USER_ID,
-    type: 'deposit',
-    amount: 5000,
-    balanceAfter: 5000,
-    refId: 'welcome_momo_deposit',
-    isDemo: false,
-    createdAt: new Date().toISOString(),
-  });
+  for (const entry of ledgerEntries) {
+    ledger.push(entry);
+  }
+  persistLocalStore();
 }
 
 // Provably Fair Round Generation (Deterministic Epoch-Synced for Serverless & Node)
@@ -605,7 +860,7 @@ function syncRounds() {
                 }
                 u.updatedAt = new Date().toISOString();
                 round.totalPayout += payout;
-                ledger.push({
+                const entry: LedgerEntryDoc = {
                   id: `led_${crypto.randomUUID()}`,
                   userId: u.uid,
                   type: 'payout',
@@ -614,7 +869,12 @@ function syncRounds() {
                   refId: bet.betId,
                   isDemo: bet.isDemo,
                   createdAt: new Date().toISOString(),
-                });
+                };
+                void Promise.all([
+                  saveUserRecord(u),
+                  saveBetRecord(bet),
+                  appendLedgerEntry(entry),
+                ]);
               }
             }
           }
@@ -645,7 +905,7 @@ function syncRounds() {
                   else u.balance += payout;
                   u.updatedAt = new Date().toISOString();
                   round.totalPayout += payout;
-                  ledger.push({
+                  const entry: LedgerEntryDoc = {
                     id: `led_${crypto.randomUUID()}`,
                     userId: u.uid,
                     type: 'payout',
@@ -654,11 +914,19 @@ function syncRounds() {
                     refId: bet.betId,
                     isDemo: bet.isDemo,
                     createdAt: new Date().toISOString(),
-                  });
+                  };
+                  void Promise.all([
+                    saveUserRecord(u),
+                    saveBetRecord(bet),
+                    appendLedgerEntry(entry),
+                  ]);
                 }
               }
             } else {
               bet.status = 'lost';
+              if (!bet.userId.startsWith('bot_')) {
+                void saveBetRecord(bet);
+              }
             }
           }
         }
@@ -695,6 +963,7 @@ if (!process.env.VERCEL) {
 }
 
 // Initialize system
+hydrateLocalStore();
 syncRounds();
 seedInitialDemoPilot();
 
@@ -802,11 +1071,20 @@ app.get('/api/user/profile', requireAuth, async (req: AuthenticatedRequest, res:
   const userLedger = await loadUserLedger(userId);
   const userBets = await loadUserRecentBets(userId);
 
+  // Sliding 7-day session renewal when remaining lifetime drops below 6 days
+  let refreshedToken: string | undefined;
+  if (req.authExpiresAt && req.authExpiresAt - Date.now() < 6 * 24 * 60 * 60 * 1000) {
+    refreshedToken = await createSession(userId);
+    setSessionCookie(req, res, refreshedToken);
+  }
+
   res.json({
     user,
     ledger: userLedger,
     recentBets: userBets,
     realMoneyEnabled: REAL_MONEY_ENABLED,
+    sessionExpiresAt: refreshedToken ? Date.now() + SESSION_TTL_MS : req.authExpiresAt,
+    ...(refreshedToken ? { token: refreshedToken } : {}),
   });
 });
 
@@ -1262,7 +1540,8 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
   });
 
   const token = await createSession(uid);
-  res.json({ success: true, user: newUser, token });
+  setSessionCookie(req, res, token);
+  res.json({ success: true, user: newUser, token, expiresInMs: SESSION_TTL_MS });
 });
 
 const LoginSchema = z.object({
@@ -1290,7 +1569,8 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   }
 
   const token = await createSession(found.user.uid);
-  res.json({ success: true, user: found.user, token });
+  setSessionCookie(req, res, token);
+  res.json({ success: true, user: found.user, token, expiresInMs: SESSION_TTL_MS });
 });
 
 app.post('/api/auth/logout', async (req: Request, res: Response) => {
@@ -1299,6 +1579,11 @@ app.post('/api/auth/logout', async (req: Request, res: Response) => {
     const token = authHeader.slice('Bearer '.length).trim();
     await revokeSessionToken(token);
   }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    await revokeSessionToken(cookies[SESSION_COOKIE_NAME]);
+  }
+  clearSessionCookie(req, res);
   res.json({ success: true });
 });
 

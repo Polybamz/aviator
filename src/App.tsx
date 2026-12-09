@@ -27,6 +27,7 @@ import type {
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(true);
 
   // Default mode is always 'demo' until user logs in and specifically switches to 'real'
   const [activePlayMode, setActivePlayMode] = useState<'real' | 'demo'>('demo');
@@ -62,7 +63,7 @@ export default function App() {
   const [panel2Bet, setPanel2Bet] = useState<BetDoc | null>(null);
 
   // Modals
-  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(() => user === null);
+  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [isProvablyFairOpen, setIsProvablyFairOpen] = useState<boolean>(false);
   const [selectedRoundForVerify, setSelectedRoundForVerify] = useState<RoundDoc | null>(null);
@@ -120,17 +121,64 @@ export default function App() {
     setIsAuthOpen(true);
   }, []);
 
+  // Restore existing 7-day HttpOnly cookie session on initial load
+  useEffect(() => {
+    let cancelled = false;
+    const restoreSession = async () => {
+      try {
+        const res = await safeFetch('/api/user/profile', {
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        });
+        if (!cancelled && res && res.ok) {
+          const data = await res.json();
+          if (data.user) {
+            setUser(data.user);
+            setIsAuthOpen(false);
+          }
+          if (data.token) setAuthToken(data.token);
+          if (data.ledger) setLedger(data.ledger);
+          if (data.recentBets) setMyRecentBets(data.recentBets);
+          if (data.realMoneyEnabled !== undefined) setRealMoneyEnabled(data.realMoneyEnabled);
+        } else if (!cancelled) {
+          setIsAuthOpen(true);
+        }
+      } catch {
+        if (!cancelled) setIsAuthOpen(true);
+      } finally {
+        if (!cancelled) setIsRestoringSession(false);
+      }
+    };
+    restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Fetch current user and ledger
   const fetchUserProfile = useCallback(async () => {
-    if (!user || !authToken) return;
+    if (!user) return;
     try {
       const res = await safeFetch('/api/user/profile', {
+        credentials: 'include',
         headers: {
-          Authorization: `Bearer ${authToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         },
       });
       if (res && res.status === 401) {
-        clearAuthSession('Your session expired or could not be verified across servers. Please sign in again.');
+        let message = 'Your session expired or could not be verified across servers. Please sign in again.';
+        try {
+          const errData = await res.json();
+          if (errData?.code === 'PERSISTENCE_NOT_CONFIGURED' && errData?.error) {
+            message = errData.error;
+          }
+        } catch {
+          // Use default notice
+        }
+        clearAuthSession(message);
         return;
       }
       if (res && res.ok) {
@@ -138,6 +186,7 @@ export default function App() {
         if (data.user) {
           setUser(data.user);
         }
+        if (data.token) setAuthToken(data.token);
         if (data.ledger) setLedger(data.ledger);
         if (data.recentBets) setMyRecentBets(data.recentBets);
         if (data.realMoneyEnabled !== undefined) setRealMoneyEnabled(data.realMoneyEnabled);
@@ -236,7 +285,7 @@ export default function App() {
 
   // Authenticated profile sync (delayed slightly after auth so initial user state isn't raced)
   useEffect(() => {
-    if (!user || !authToken) return;
+    if (!user) return;
     const syncTimer = setTimeout(() => {
       fetchUserProfile();
     }, 3000);
@@ -245,7 +294,7 @@ export default function App() {
       clearTimeout(syncTimer);
       clearInterval(intervalProfile);
     };
-  }, [user?.uid, authToken, fetchUserProfile]);
+  }, [user?.uid, fetchUserProfile]);
 
   // Handle Authentication Success (Register or Login)
   const handleAuthSuccess = (authenticatedUser: UserProfile, token: string) => {
@@ -256,17 +305,17 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    if (authToken) {
-      try {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${authToken}`,
-          },
-        });
-      } catch {
-        // Ignore network error during logout cleanup
-      }
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+      });
+    } catch {
+      // Ignore network error during logout cleanup
     }
     clearAuthSession();
   };
@@ -277,7 +326,7 @@ export default function App() {
     amountCents: number,
     autoCashout?: number
   ): Promise<BetDoc | null> => {
-    if (!user || !authToken) {
+    if (!user) {
       setIsAuthOpen(true);
       return null;
     }
@@ -288,9 +337,11 @@ export default function App() {
 
     const res = await fetch('/api/bets/place', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       },
       body: JSON.stringify({
         roundId: currentRound.roundId,
@@ -322,16 +373,18 @@ export default function App() {
 
   // Cash Out Handler
   const handleCashout = async (betId: string): Promise<boolean> => {
-    if (!user || !authToken) {
+    if (!user) {
       setIsAuthOpen(true);
       return false;
     }
 
     const res = await fetch('/api/bets/cashout', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       },
       body: JSON.stringify({
         betId,
@@ -380,15 +433,17 @@ export default function App() {
 
   // Demo Top-Up Handler
   const handleTopUpDemo = async () => {
-    if (!user || !authToken) {
+    if (!user) {
       setIsAuthOpen(true);
       return;
     }
     const res = await fetch('/api/wallet/topup', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       },
     });
 
@@ -411,15 +466,17 @@ export default function App() {
     dailyLossLimit?: number;
     selfExcludeHours?: number;
   }) => {
-    if (!user || !authToken) {
+    if (!user) {
       setIsAuthOpen(true);
       return;
     }
     const res = await fetch('/api/user/responsible-gambling', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       },
       body: JSON.stringify(settings),
     });
@@ -755,7 +812,7 @@ export default function App() {
 
       {/* Modals */}
       <AuthModal
-        isOpen={!user || isAuthOpen}
+        isOpen={!isRestoringSession && (!user || isAuthOpen)}
         onClose={() => {
           if (user) setIsAuthOpen(false);
         }}
@@ -764,7 +821,7 @@ export default function App() {
         notice={authNotice}
       />
 
-      {user && authToken && (
+      {user && (
         <WalletModal
           isOpen={isWalletOpen}
           onClose={() => setIsWalletOpen(false)}
@@ -786,7 +843,7 @@ export default function App() {
         />
       )}
 
-      {user && user.role === 'admin' && authToken && (
+      {user && user.role === 'admin' && (
         <AdminModal
           isOpen={isAdminOpen}
           onClose={() => setIsAdminOpen(false)}

@@ -5,7 +5,7 @@ import type { RoundDoc } from '../types/game.ts';
 interface AdminModalProps {
   isOpen: boolean;
   onClose: () => void;
-  authToken: string;
+  authToken?: string | null;
 }
 
 interface AdminOverviewData {
@@ -33,13 +33,15 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, authTok
   const [isLoading, setIsLoading] = useState<boolean>(false);
 
   useEffect(() => {
-    if (!isOpen || !authToken) return;
+    if (!isOpen) return;
     const fetchAdminData = async () => {
       setIsLoading(true);
       try {
         const res = await fetch('/api/admin/overview', {
+          credentials: 'include',
           headers: {
-            Authorization: `Bearer ${authToken}`,
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
           },
         });
         if (res.ok) {
