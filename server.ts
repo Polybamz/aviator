@@ -40,6 +40,12 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.use(express.json());
 
+// Live game data must never be served from a CDN or browser cache (Vercel edge, proxies)
+app.use('/api', (_req, res, next) => {
+  res.set('Cache-Control', 'no-store, max-age=0');
+  next();
+});
+
 // Same-Origin CORS Middleware (never emits wildcard * on authenticated routes)
 app.use((req, res, next) => {
   const origin = req.headers.origin;
@@ -2064,25 +2070,102 @@ function seedBotBets(roundId: string) {
   }
 }
 
+/*
+ * Canonical round schedule.
+ *
+ * On Vercel every request may hit a different serverless instance, and instances are frozen
+ * between requests, so there is no shared game loop. To keep every instance in agreement the
+ * schedule is a pure function of time: time is split into fixed windows, each window's first
+ * round opens exactly at the window start, and each following round opens when the previous
+ * one's cooldown ends. A round that would not finish inside its window is not created; the
+ * next round opens at the next window start instead. Any instance, whatever it saw before,
+ * can therefore rebuild the same rounds (same ids, seeds and times) from the window start.
+ */
+const SCHEDULE_WINDOW_MS = 6 * 60 * 60 * 1000;
+
+function scheduleWindowStart(t: number): number {
+  return Math.floor(t / SCHEDULE_WINDOW_MS) * SCHEDULE_WINDOW_MS;
+}
+
+function firstNonceOfWindow(windowStart: number): number {
+  return Math.floor(windowStart / 10000) + 1;
+}
+
+/** End of a round (cooldown included) if it opens at `opensAt` with `nonce` and the auto crash point. */
+function autoRoundEnd(opensAt: number, nonce: number): number {
+  const serverSeed = crypto
+    .createHmac('sha256', ROUND_SEED_SECRET)
+    .update(`seed:${opensAt}:${nonce}`)
+    .digest('hex');
+  const crashPoint = computeAutoCrashPoint(serverSeed, nonce);
+  const flightMs = Math.round(getFlightDurationSeconds(crashPoint, GAME_CONFIG.GROWTH_RATE) * 1000);
+  return opensAt + GAME_CONFIG.BETTING_DURATION_MS + flightMs + GAME_CONFIG.COOLDOWN_MS;
+}
+
+/** Where the round after `prev` opens, and its nonce, following the canonical schedule. */
+function nextRoundSlot(prev: RoundDoc): { opensAt: number; nonce: number } {
+  const prevEnd = prev.crashTime + GAME_CONFIG.COOLDOWN_MS;
+  const windowEnd = scheduleWindowStart(prev.bettingOpensAt) + SCHEDULE_WINDOW_MS;
+  const nonce = prev.nonce + 1;
+  if (prevEnd < windowEnd && autoRoundEnd(prevEnd, nonce) <= windowEnd) {
+    return { opensAt: prevEnd, nonce };
+  }
+  // Does not fit in this window: the next window starts fresh. (Only a manual override can
+  // make prevEnd pass the window end; never overlap it.)
+  return { opensAt: Math.max(windowEnd, prevEnd), nonce: firstNonceOfWindow(windowEnd) };
+}
+
 // Ensure round queue is kept full (and catches up immediately after serverless cold starts)
 function syncRounds() {
   const now = Date.now();
+  const currentWindow = scheduleWindowStart(now);
 
-  // If no rounds exist (e.g. cold boot), backfill from a fixed 6-hour epoch boundary
-  // so all serverless instances generate the exact same schedule and recent history.
-  if (rounds.size === 0) {
-    const WINDOW_MS = 6 * 60 * 60 * 1000;
-    const anchor = Math.floor(now / WINDOW_MS) * WINDOW_MS;
-    let cursor = anchor;
-    let seq = Math.floor(anchor / 10000);
-    while (cursor <= now) {
-      const r = createNextRound(cursor, ++seq);
-      // Only seed bot bets for recent / active rounds to keep memory lean
-      if (r.crashTime + GAME_CONFIG.COOLDOWN_MS > now - 120000) {
-        seedBotBets(r.roundId);
+  let latest: RoundDoc | undefined;
+  for (const r of rounds.values()) {
+    if (!latest || r.bettingOpensAt > latest.bettingOpensAt) latest = r;
+  }
+  // Cold start, or this instance was frozen past a window boundary: rebuild from the
+  // current window start, exactly as every other instance does.
+  const rebuild =
+    !latest ||
+    (scheduleWindowStart(latest.bettingOpensAt) < currentWindow &&
+      latest.crashTime + GAME_CONFIG.COOLDOWN_MS <= currentWindow);
+
+  let upcoming = rebuild
+    ? 0
+    : Array.from(rounds.values()).filter(r => r.crashTime + GAME_CONFIG.COOLDOWN_MS > now).length;
+  let createdWithManualControl = false;
+  if (rebuild) latest = undefined;
+
+  while (upcoming < 3) {
+    const slot = latest
+      ? nextRoundSlot(latest)
+      : { opensAt: currentWindow, nonce: firstNonceOfWindow(currentWindow) };
+    const isFuture = slot.opensAt > now;
+    const existing = rounds.get(`rnd_${slot.opensAt}_${slot.nonce}`);
+    if (
+      !existing &&
+      isFuture &&
+      crashControl.mode === 'manual' &&
+      (crashControl.queuedCrashPoints.length > 0 || crashControl.pinnedCrashPoint !== null)
+    ) {
+      createdWithManualControl = true;
+    }
+    const r = existing ?? createNextRound(slot.opensAt, slot.nonce, isFuture);
+    // Only seed bot bets for recent / active rounds to keep memory lean
+    if (r.crashTime + GAME_CONFIG.COOLDOWN_MS > now - 120000 && !bets.has(`bot_${r.roundId}_0`)) {
+      seedBotBets(r.roundId);
+    }
+    if (r.crashTime + GAME_CONFIG.COOLDOWN_MS > now) upcoming++;
+    latest = r;
+  }
+  if (rebuild) {
+    // Drop rounds a frozen instance had from older windows' future (never seen by players here)
+    for (const r of Array.from(rounds.values())) {
+      if (r.status === 'scheduled' && r.bettingOpensAt < currentWindow) {
+        rounds.delete(r.roundId);
+        roundSecrets.delete(r.roundId);
       }
-      cursor = r.crashTime + GAME_CONFIG.COOLDOWN_MS;
-      currentRoundId = r.roundId;
     }
   }
 
@@ -2203,27 +2286,6 @@ function syncRounds() {
         }
       }
     }
-  }
-
-  // Pre-create future rounds so there are always at least 3 queued up
-  const activeAndFuture = Array.from(rounds.values())
-    .filter(r => r.crashTime + GAME_CONFIG.COOLDOWN_MS > now)
-    .sort((a, b) => a.bettingOpensAt - b.bettingOpensAt);
-
-  let lastEndTime = activeAndFuture.length > 0
-    ? activeAndFuture[activeAndFuture.length - 1].crashTime + GAME_CONFIG.COOLDOWN_MS
-    : now;
-
-  let createdWithManualControl = false;
-  while (activeAndFuture.length < 3) {
-    const hadQueued = crashControl.queuedCrashPoints.length > 0;
-    const nextRound = createNextRound(lastEndTime, undefined, true);
-    if (hadQueued || crashControl.pinnedCrashPoint !== null) {
-      createdWithManualControl = true;
-    }
-    seedBotBets(nextRound.roundId);
-    activeAndFuture.push(nextRound);
-    lastEndTime = nextRound.crashTime + GAME_CONFIG.COOLDOWN_MS;
   }
 
   if (createdWithManualControl) {

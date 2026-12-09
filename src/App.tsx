@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   Plane,
   Users,
@@ -21,6 +21,13 @@ import type {
   RoundDoc,
   UserProfile,
 } from './types/game.ts';
+
+const PHASE_ORDER: Record<RoundDoc['status'], number> = {
+  scheduled: 0,
+  betting: 1,
+  flying: 2,
+  crashed: 3,
+};
 
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -185,14 +192,29 @@ export default function App() {
     }
   }, [user?.uid, authToken, clearAuthSession]);
 
-  // Fetch rounds and active game state
+  // Fetch rounds and active game state.
+  // On serverless hosting, polls can come back out of order (slow instance, cold start), so a
+  // response is applied only if it is newer than what is shown: never an older round, and never
+  // an earlier phase of the same round (e.g. "betting" again after the plane took off).
+  const gameStateSeqRef = useRef(0);
+  const appliedGameStateSeqRef = useRef(0);
+  const shownRoundRef = useRef<RoundDoc | null>(null);
   const fetchGameState = useCallback(async () => {
+    const seq = ++gameStateSeqRef.current;
     try {
       const res = await safeFetch('/api/rounds/current');
       if (res && res.ok) {
         const data = await res.json();
+        if (seq < appliedGameStateSeqRef.current) return; // a newer poll already answered
         if (data.currentRound) {
           const newRound: RoundDoc = data.currentRound;
+          const shown = shownRoundRef.current;
+          if (shown) {
+            if (newRound.roundId !== shown.roundId && newRound.bettingOpensAt < shown.bettingOpensAt) return;
+            if (newRound.roundId === shown.roundId && PHASE_ORDER[newRound.status] < PHASE_ORDER[shown.status]) return;
+          }
+          appliedGameStateSeqRef.current = seq;
+          shownRoundRef.current = newRound;
           setCurrentRound(newRound);
 
           // Clear active panel bets when round changes
@@ -291,6 +313,29 @@ export default function App() {
     const intervalBets = setInterval(fetchRoundBets, 1500);
     return () => clearInterval(intervalBets);
   }, [currentRound?.roundId, fetchRoundBets]);
+
+  // The server's "flying" status only arrives with the next poll, which can lag on serverless
+  // hosting. Switch to "flying" locally at the exact takeoff time so betting closes with the plane.
+  const [phaseTick, setPhaseTick] = useState(0);
+  useEffect(() => {
+    if (currentRound?.status !== 'betting') return;
+    const msLeft = currentRound.bettingClosesAt - (Date.now() + serverTimeOffset);
+    if (msLeft <= 0) return;
+    const timer = setTimeout(() => setPhaseTick((t) => t + 1), msLeft + 5);
+    return () => clearTimeout(timer);
+  }, [currentRound?.roundId, currentRound?.status, currentRound?.bettingClosesAt, serverTimeOffset]);
+
+  const displayRound = useMemo<RoundDoc | null>(() => {
+    if (
+      currentRound &&
+      currentRound.status === 'betting' &&
+      Date.now() + serverTimeOffset >= currentRound.bettingClosesAt
+    ) {
+      return { ...currentRound, status: 'flying' };
+    }
+    return currentRound;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentRound, serverTimeOffset, phaseTick]);
 
   // When the round crashes, pull the settled bets and balance right away
   useEffect(() => {
@@ -563,7 +608,7 @@ export default function App() {
           <div className="flex-1 flex flex-col gap-3 sm:gap-4">
             {/* Animated 60fps Canvas */}
             <FlightCanvas
-              currentRound={currentRound}
+              currentRound={displayRound}
               serverTimeOffset={serverTimeOffset}
               onMultiplierTick={setCurrentMultiplier}
             />
@@ -574,7 +619,7 @@ export default function App() {
               <div className="flex-1 min-w-0">
                 <BetPanel
                   panelIndex={1}
-                  currentRound={currentRound}
+                  currentRound={displayRound}
                   userBalance={activeBalanceCents}
                   currency={user?.currency || 'USD'}
                   currentMultiplier={currentMultiplier}
@@ -605,7 +650,7 @@ export default function App() {
                 <div className="hidden sm:block h-full">
                   <BetPanel
                     panelIndex={2}
-                    currentRound={currentRound}
+                    currentRound={displayRound}
                     userBalance={activeBalanceCents}
                     currency={user?.currency || 'USD'}
                     currentMultiplier={currentMultiplier}
