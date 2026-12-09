@@ -63,6 +63,7 @@ export default function App() {
 
   // Modals
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(() => user === null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [isProvablyFairOpen, setIsProvablyFairOpen] = useState<boolean>(false);
   const [selectedRoundForVerify, setSelectedRoundForVerify] = useState<RoundDoc | null>(null);
   const [isWalletOpen, setIsWalletOpen] = useState<boolean>(false);
@@ -102,7 +103,7 @@ export default function App() {
     }
   }, []);
 
-  const clearAuthSession = useCallback(() => {
+  const clearAuthSession = useCallback((notice?: string) => {
     setUser(null);
     setAuthToken(null);
     setLedger([]);
@@ -115,6 +116,7 @@ export default function App() {
     setIsAdminOpen(false);
     setIsProvablyFairOpen(false);
     setIsMobileLiveBetsOpen(false);
+    if (notice) setAuthNotice(notice);
     setIsAuthOpen(true);
   }, []);
 
@@ -128,7 +130,7 @@ export default function App() {
         },
       });
       if (res && res.status === 401) {
-        clearAuthSession();
+        clearAuthSession('Your session expired or could not be verified across servers. Please sign in again.');
         return;
       }
       if (res && res.ok) {
@@ -199,25 +201,20 @@ export default function App() {
     }
   }, [currentRound?.roundId, user?.uid]);
 
-  // Initial boot and polling
+  // Public time & round state polling (independent of auth state)
   useEffect(() => {
     const initTimer = setTimeout(() => {
       syncServerTime();
       fetchGameState();
-      if (user) {
-        fetchUserProfile();
-      }
     }, 100);
 
     const intervalTime = setInterval(syncServerTime, 15000);
-    const intervalGame = setInterval(fetchGameState, 600);
-    const intervalBets = setInterval(fetchRoundBets, 900);
+    const intervalGame = setInterval(fetchGameState, 1500);
 
     const handleVisibilityChange = () => {
       if (!document.hidden) {
         syncServerTime();
         fetchGameState();
-        if (user) fetchUserProfile();
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -226,13 +223,33 @@ export default function App() {
       clearTimeout(initTimer);
       clearInterval(intervalTime);
       clearInterval(intervalGame);
-      clearInterval(intervalBets);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [syncServerTime, fetchGameState, fetchUserProfile, fetchRoundBets, user?.uid]);
+  }, [syncServerTime, fetchGameState]);
+
+  // Round bets polling for the active round
+  useEffect(() => {
+    if (!currentRound?.roundId) return;
+    const intervalBets = setInterval(fetchRoundBets, 2500);
+    return () => clearInterval(intervalBets);
+  }, [currentRound?.roundId, fetchRoundBets]);
+
+  // Authenticated profile sync (delayed slightly after auth so initial user state isn't raced)
+  useEffect(() => {
+    if (!user || !authToken) return;
+    const syncTimer = setTimeout(() => {
+      fetchUserProfile();
+    }, 3000);
+    const intervalProfile = setInterval(fetchUserProfile, 15000);
+    return () => {
+      clearTimeout(syncTimer);
+      clearInterval(intervalProfile);
+    };
+  }, [user?.uid, authToken, fetchUserProfile]);
 
   // Handle Authentication Success (Register or Login)
   const handleAuthSuccess = (authenticatedUser: UserProfile, token: string) => {
+    setAuthNotice(null);
     setUser(authenticatedUser);
     setAuthToken(token);
     setIsAuthOpen(false);
@@ -744,6 +761,7 @@ export default function App() {
         }}
         onAuthSuccess={handleAuthSuccess}
         canDismiss={user !== null}
+        notice={authNotice}
       />
 
       {user && authToken && (

@@ -18,6 +18,7 @@ interface AuthModalProps {
   onClose?: () => void;
   onAuthSuccess: (user: UserProfile, token: string) => void;
   canDismiss?: boolean;
+  notice?: string | null;
 }
 
 const COUNTRIES = [
@@ -39,6 +40,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onClose,
   onAuthSuccess,
   canDismiss = false,
+  notice = null,
 }) => {
   const [mode, setMode] = useState<'register' | 'login'>('register');
   const [displayName, setDisplayName] = useState('');
@@ -201,6 +203,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <span>Sign In</span>
           </button>
         </div>
+
+        {/* Session / Notice Alert */}
+        {notice && !error && (
+          <div className="mb-4 p-3 bg-amber-950/50 border border-amber-600/40 rounded-xl text-amber-200 text-xs">
+            {notice}
+          </div>
+        )}
 
         {/* Form */}
         <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">

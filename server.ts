@@ -48,6 +48,49 @@ app.use((req, res, next) => {
   next();
 });
 
+// Optional Serverless Persistence (Vercel KV / Upstash Redis REST)
+const KV_REST_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
+const KV_REST_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const HAS_KV = Boolean(KV_REST_URL && KV_REST_TOKEN);
+
+async function kvCmd<T = unknown>(...args: (string | number)[]): Promise<T | null> {
+  if (!HAS_KV) return null;
+  try {
+    const res = await fetch(KV_REST_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${KV_REST_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(args),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { result?: T };
+    return json.result ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function kvGetJson<T>(key: string): Promise<T | null> {
+  const raw = await kvCmd<string | null>('GET', key);
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function kvSetJson(key: string, value: unknown, ttlSeconds?: number): Promise<void> {
+  const serialized = JSON.stringify(value);
+  if (ttlSeconds) {
+    await kvCmd('SET', key, serialized, 'EX', ttlSeconds);
+  } else {
+    await kvCmd('SET', key, serialized);
+  }
+}
+
 // Password Hashing & Session Management
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -71,23 +114,43 @@ interface SessionRecord {
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-const SESSION_SECRET =
+let cachedSessionSecret =
   process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+let sessionSecretSyncedFromKv = Boolean(process.env.SESSION_SECRET) || !HAS_KV;
+
+async function getSessionSecret(): Promise<string> {
+  if (sessionSecretSyncedFromKv) return cachedSessionSecret;
+  const existing = await kvCmd<string | null>('GET', 'aviator:session_secret');
+  if (existing && typeof existing === 'string') {
+    cachedSessionSecret = existing;
+    sessionSecretSyncedFromKv = true;
+    return cachedSessionSecret;
+  }
+  const candidate = crypto.randomBytes(32).toString('hex');
+  await kvCmd('SET', 'aviator:session_secret', candidate, 'NX');
+  const confirmed = await kvCmd<string | null>('GET', 'aviator:session_secret');
+  cachedSessionSecret = confirmed || candidate;
+  sessionSecretSyncedFromKv = true;
+  return cachedSessionSecret;
+}
+
 const sessions = new Map<string, SessionRecord>();
 const revokedTokens = new Set<string>();
 
-function signSessionToken(uid: string, expiresAt: number): string {
+async function signSessionToken(uid: string, expiresAt: number): Promise<string> {
+  const secret = await getSessionSecret();
   const payload = Buffer.from(JSON.stringify({ uid, exp: expiresAt }), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifySignedSessionToken(token: string): SessionRecord | null {
+async function verifySignedSessionToken(token: string): Promise<SessionRecord | null> {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payloadB64, sigB64] = parts;
+  const secret = await getSessionSecret();
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', secret)
     .update(payloadB64)
     .digest('base64url');
   const sigBuf = Buffer.from(sigB64);
@@ -107,11 +170,32 @@ function verifySignedSessionToken(token: string): SessionRecord | null {
   }
 }
 
-function createSession(uid: string): string {
+async function createSession(uid: string): Promise<string> {
   const expiresAt = Date.now() + SESSION_TTL_MS;
-  const token = signSessionToken(uid, expiresAt);
+  const token = await signSessionToken(uid, expiresAt);
   sessions.set(token, { uid, expiresAt });
   return token;
+}
+
+async function isTokenRevoked(token: string): Promise<boolean> {
+  if (revokedTokens.has(token)) return true;
+  if (!HAS_KV) return false;
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const found = await kvCmd<string | null>('GET', `aviator:revoked:${tokenHash}`);
+  if (found) {
+    revokedTokens.add(token);
+    return true;
+  }
+  return false;
+}
+
+async function revokeSessionToken(token: string): Promise<void> {
+  sessions.delete(token);
+  revokedTokens.add(token);
+  if (HAS_KV) {
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    await kvCmd('SET', `aviator:revoked:${tokenHash}`, '1', 'EX', 86400);
+  }
 }
 
 interface AuthenticatedRequest extends Request {
@@ -119,36 +203,179 @@ interface AuthenticatedRequest extends Request {
   authToken?: string;
 }
 
-function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
-    return;
+// In-Memory Data Store (Acts as primary in local Node and L1 cache when KV is enabled)
+const users = new Map<string, UserProfile>();
+const userCredentials = new Map<string, { uid?: string; passwordHash: string }>();
+const payments: import('./src/types/game.ts').PaymentTransaction[] = [];
+const ledger: LedgerEntryDoc[] = [];
+const rounds = new Map<string, RoundDoc>();
+const roundSecrets = new Map<string, RoundSecretDoc>();
+const bets = new Map<string, BetDoc>();
+const idempotencyKeys = new Set<string>();
+const userLastBetTime = new Map<string, number>();
+const userLastTopupTime = new Map<string, number>();
+
+async function loadUserById(uid: string): Promise<UserProfile | null> {
+  const mem = users.get(uid);
+  if (mem) return mem;
+  if (!HAS_KV) return null;
+  const remote = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
+  if (remote) {
+    users.set(uid, remote);
+    return remote;
+  }
+  return null;
+}
+
+async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise<void> {
+  users.set(user.uid, user);
+  const normalizedEmail = user.email.toLowerCase().trim();
+  if (passwordHash) {
+    userCredentials.set(normalizedEmail, { uid: user.uid, passwordHash });
+  }
+  if (HAS_KV) {
+    await kvSetJson(`aviator:user:${user.uid}`, user);
+    if (passwordHash) {
+      await kvSetJson(`aviator:cred:${normalizedEmail}`, { uid: user.uid, passwordHash });
+    }
+    if (user.phone) {
+      await kvCmd('SET', `aviator:phone:${user.phone.trim()}`, user.uid);
+    }
+  }
+}
+
+async function findUserByIdentifier(identifier: string): Promise<{ user: UserProfile; passwordHash: string } | null> {
+  const normalized = identifier.toLowerCase().trim();
+  for (const u of users.values()) {
+    if (u.email.toLowerCase() === normalized || (u.phone && u.phone.trim() === identifier.trim())) {
+      const cred = userCredentials.get(u.email.toLowerCase());
+      if (cred) return { user: u, passwordHash: cred.passwordHash };
+    }
+  }
+  if (!HAS_KV) return null;
+
+  // Lookup by email in KV
+  const cred = await kvGetJson<{ uid: string; passwordHash: string }>(`aviator:cred:${normalized}`);
+  if (cred?.uid) {
+    const user = await loadUserById(cred.uid);
+    if (user) {
+      userCredentials.set(user.email.toLowerCase(), { uid: user.uid, passwordHash: cred.passwordHash });
+      return { user, passwordHash: cred.passwordHash };
+    }
   }
 
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (revokedTokens.has(token)) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
+  // Lookup by phone in KV
+  const phoneUid = await kvCmd<string | null>('GET', `aviator:phone:${identifier.trim()}`);
+  if (phoneUid) {
+    const user = await loadUserById(phoneUid);
+    if (user) {
+      const phoneCred = await kvGetJson<{ uid: string; passwordHash: string }>(
+        `aviator:cred:${user.email.toLowerCase()}`
+      );
+      if (phoneCred) {
+        userCredentials.set(user.email.toLowerCase(), { uid: user.uid, passwordHash: phoneCred.passwordHash });
+        return { user, passwordHash: phoneCred.passwordHash };
+      }
+    }
   }
+  return null;
+}
 
-  const session = sessions.get(token) || verifySignedSessionToken(token);
-  if (!session || session.expiresAt < Date.now()) {
-    if (sessions.has(token)) sessions.delete(token);
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
+async function appendLedgerEntry(entry: LedgerEntryDoc): Promise<void> {
+  ledger.push(entry);
+  if (HAS_KV) {
+    const existing = (await kvGetJson<LedgerEntryDoc[]>(`aviator:ledger:${entry.userId}`)) || [];
+    const updated = [entry, ...existing].slice(0, 100);
+    await kvSetJson(`aviator:ledger:${entry.userId}`, updated);
   }
+}
 
-  const user = users.get(session.uid);
-  if (!user) {
-    sessions.delete(token);
-    res.status(401).json({ error: 'Account not found. Please sign in again.' });
-    return;
+async function loadUserLedger(uid: string): Promise<LedgerEntryDoc[]> {
+  if (HAS_KV) {
+    const remote = await kvGetJson<LedgerEntryDoc[]>(`aviator:ledger:${uid}`);
+    if (remote) return remote.slice(0, 20);
   }
+  return ledger
+    .filter(l => l.userId === uid)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, 20);
+}
 
-  req.authUser = user;
-  req.authToken = token;
-  next();
+async function saveBetRecord(bet: BetDoc): Promise<void> {
+  bets.set(bet.betId, bet);
+  if (HAS_KV) {
+    await kvSetJson(`aviator:bet:${bet.betId}`, bet, 86400);
+    const userBets = (await kvGetJson<BetDoc[]>(`aviator:user_bets:${bet.userId}`)) || [];
+    const idx = userBets.findIndex(b => b.betId === bet.betId);
+    if (idx >= 0) userBets[idx] = bet;
+    else userBets.unshift(bet);
+    await kvSetJson(`aviator:user_bets:${bet.userId}`, userBets.slice(0, 100));
+
+    const roundBets = (await kvGetJson<BetDoc[]>(`aviator:round_bets:${bet.roundId}`)) || [];
+    const rIdx = roundBets.findIndex(b => b.betId === bet.betId);
+    if (rIdx >= 0) roundBets[rIdx] = bet;
+    else roundBets.push(bet);
+    await kvSetJson(`aviator:round_bets:${bet.roundId}`, roundBets, 3600);
+  }
+}
+
+async function loadBetById(betId: string): Promise<BetDoc | null> {
+  const mem = bets.get(betId);
+  if (mem) return mem;
+  if (!HAS_KV) return null;
+  const remote = await kvGetJson<BetDoc>(`aviator:bet:${betId}`);
+  if (remote) {
+    bets.set(betId, remote);
+    return remote;
+  }
+  return null;
+}
+
+async function loadUserRecentBets(uid: string): Promise<BetDoc[]> {
+  if (HAS_KV) {
+    const remote = await kvGetJson<BetDoc[]>(`aviator:user_bets:${uid}`);
+    if (remote) return remote.slice(0, 30);
+  }
+  return Array.from(bets.values())
+    .filter(b => b.userId === uid)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, 30);
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (await isTokenRevoked(token)) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
+
+    const session = sessions.get(token) || (await verifySignedSessionToken(token));
+    if (!session || session.expiresAt < Date.now()) {
+      if (sessions.has(token)) sessions.delete(token);
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
+
+    const user = await loadUserById(session.uid);
+    if (!user) {
+      sessions.delete(token);
+      res.status(401).json({ error: 'Account not found. Please sign in again.' });
+      return;
+    }
+
+    req.authUser = user;
+    req.authToken = token;
+    next();
+  } catch {
+    res.status(401).json({ error: 'Authentication verification failed.' });
+  }
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -158,18 +385,6 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
   }
   next();
 }
-
-// In-Memory Data Store (Acts as Server-Authoritative DB / Firestore mirror)
-const users = new Map<string, UserProfile>();
-const userCredentials = new Map<string, { passwordHash: string }>();
-const payments: import('./src/types/game.ts').PaymentTransaction[] = [];
-const ledger: LedgerEntryDoc[] = [];
-const rounds = new Map<string, RoundDoc>();
-const roundSecrets = new Map<string, RoundSecretDoc>();
-const bets = new Map<string, BetDoc>();
-const idempotencyKeys = new Set<string>();
-const userLastBetTime = new Map<string, number>();
-const userLastTopupTime = new Map<string, number>();
 
 let roundNonceCounter = 1000;
 let currentRoundId = '';
@@ -555,39 +770,37 @@ app.get('/api/rounds/history', (_req: Request, res: Response) => {
 });
 
 // Live Bets for the Current Round
-app.get('/api/bets/round/:roundId', (req: Request, res: Response) => {
+app.get('/api/bets/round/:roundId', async (req: Request, res: Response) => {
   syncRounds();
   const { roundId } = req.params;
-  const roundBets = Array.from(bets.values())
-    .filter(b => b.roundId === roundId)
-    .map(b => ({
-      betId: b.betId,
-      username: b.username,
-      panelIndex: b.panelIndex,
-      amount: b.amount,
-      autoCashout: b.autoCashout,
-      status: b.status,
-      cashedOutMultiplier: b.cashedOutMultiplier,
-      payoutAmount: b.payoutAmount,
-      isDemo: b.isDemo,
-    }));
+  const memBets = Array.from(bets.values()).filter(b => b.roundId === roundId);
+  const kvBets = HAS_KV ? (await kvGetJson<BetDoc[]>(`aviator:round_bets:${roundId}`)) || [] : [];
+  const merged = new Map<string, BetDoc>();
+  for (const b of memBets) merged.set(b.betId, b);
+  for (const b of kvBets) {
+    if (!merged.has(b.betId)) merged.set(b.betId, b);
+  }
+  const roundBets = Array.from(merged.values()).map(b => ({
+    betId: b.betId,
+    username: b.username,
+    panelIndex: b.panelIndex,
+    amount: b.amount,
+    autoCashout: b.autoCashout,
+    status: b.status,
+    cashedOutMultiplier: b.cashedOutMultiplier,
+    payoutAmount: b.payoutAmount,
+    isDemo: b.isDemo,
+  }));
 
   res.json({ bets: roundBets });
 });
 
 // User Profile & Ledger Balance (Authenticated)
-app.get('/api/user/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.get('/api/user/profile', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const user = req.authUser!;
   const userId = user.uid;
-  const userLedger = ledger
-    .filter(l => l.userId === userId)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-    .slice(0, 20);
-
-  const userBets = Array.from(bets.values())
-    .filter(b => b.userId === userId)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-    .slice(0, 30);
+  const userLedger = await loadUserLedger(userId);
+  const userBets = await loadUserRecentBets(userId);
 
   res.json({
     user,
@@ -607,7 +820,7 @@ const PlaceBetSchema = z.object({
   isDemo: z.boolean().default(true),
 });
 
-app.post('/api/bets/place', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/bets/place', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   syncRounds();
   const parseResult = PlaceBetSchema.safeParse(req.body);
   if (!parseResult.success) {
@@ -680,7 +893,8 @@ app.post('/api/bets/place', requireAuth, (req: AuthenticatedRequest, res: Respon
   }
 
   // Enforce single bet per panel per round
-  const hasExistingPanelBet = Array.from(bets.values()).some(
+  const userRecent = await loadUserRecentBets(userId);
+  const hasExistingPanelBet = userRecent.some(
     b => b.roundId === roundId && b.userId === userId && b.panelIndex === panelIndex
   );
   if (hasExistingPanelBet) {
@@ -688,20 +902,21 @@ app.post('/api/bets/place', requireAuth, (req: AuthenticatedRequest, res: Respon
     return;
   }
 
-  // Deduct balance and create ledger entry inside atomic block
+  // Deduct balance and create ledger entry
   if (isDemo) {
     user.demoBalance -= amountCents;
   } else {
     user.balance -= amountCents;
   }
   user.updatedAt = new Date().toISOString();
+  await saveUserRecord(user);
 
   const betId = `bet_${crypto.randomUUID()}`;
   idempotencyKeys.add(idempotencyKey);
 
   const newBalance = isDemo ? user.demoBalance : user.balance;
 
-  ledger.push({
+  await appendLedgerEntry({
     id: `led_${crypto.randomUUID()}`,
     userId,
     type: 'bet',
@@ -727,7 +942,7 @@ app.post('/api/bets/place', requireAuth, (req: AuthenticatedRequest, res: Respon
     createdAt: new Date().toISOString(),
   };
 
-  bets.set(betId, newBet);
+  await saveBetRecord(newBet);
   round.totalBets += 1;
   round.totalWagered += amountCents;
 
@@ -743,7 +958,7 @@ const CashoutSchema = z.object({
   betId: z.string().min(1),
 });
 
-app.post('/api/bets/cashout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/bets/cashout', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   syncRounds();
   const parseResult = CashoutSchema.safeParse(req.body);
   if (!parseResult.success) {
@@ -756,7 +971,7 @@ app.post('/api/bets/cashout', requireAuth, (req: AuthenticatedRequest, res: Resp
   const { betId } = parseResult.data;
   const now = Date.now();
 
-  const bet = bets.get(betId);
+  const bet = await loadBetById(betId);
   if (!bet || bet.userId !== userId) {
     res.status(404).json({ error: 'Bet not found or unauthorized' });
     return;
@@ -787,6 +1002,7 @@ app.post('/api/bets/cashout', requireAuth, (req: AuthenticatedRequest, res: Resp
   // If server time is at or after crash time, the bet crashed and is lost!
   if (now >= round.crashTime || elapsedSeconds >= crashSeconds) {
     bet.status = 'lost';
+    await saveBetRecord(bet);
     res.status(400).json({
       error: 'Plane flew away before cash out!',
       crashed: true,
@@ -810,15 +1026,17 @@ app.post('/api/bets/cashout', requireAuth, (req: AuthenticatedRequest, res: Resp
     user.balance += payoutAmount;
   }
   user.updatedAt = new Date().toISOString();
+  await saveUserRecord(user);
 
   bet.status = 'cashed_out';
   bet.cashedOutMultiplier = multiplier;
   bet.payoutAmount = payoutAmount;
   bet.cashedOutAt = now;
+  await saveBetRecord(bet);
 
   const newBalance = bet.isDemo ? user.demoBalance : user.balance;
 
-  ledger.push({
+  await appendLedgerEntry({
     id: `led_${crypto.randomUUID()}`,
     userId,
     type: 'payout',
@@ -841,7 +1059,7 @@ app.post('/api/bets/cashout', requireAuth, (req: AuthenticatedRequest, res: Resp
 });
 
 // Top Up Play-Money Demo Credits (Authenticated, Rate-Limited)
-app.post('/api/wallet/topup', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/wallet/topup', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const user = req.authUser!;
   const userId = user.uid;
   const now = Date.now();
@@ -858,8 +1076,9 @@ app.post('/api/wallet/topup', requireAuth, (req: AuthenticatedRequest, res: Resp
   const topupAmount = GAME_CONFIG.TOP_UP_DEMO_AMOUNT_CENTS; // $1,000.00
   user.demoBalance += topupAmount;
   user.updatedAt = new Date().toISOString();
+  await saveUserRecord(user);
 
-  ledger.push({
+  await appendLedgerEntry({
     id: `led_${crypto.randomUUID()}`,
     userId,
     type: 'topup',
@@ -914,7 +1133,7 @@ const ResponsibleGamblingSchema = z.object({
   selfExcludeHours: z.number().int().min(1).max(8760).optional(),
 });
 
-app.post('/api/user/responsible-gambling', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/user/responsible-gambling', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const parseResult = ResponsibleGamblingSchema.safeParse(req.body);
   if (!parseResult.success) {
     res.status(400).json({ error: parseResult.error.message });
@@ -933,6 +1152,7 @@ app.post('/api/user/responsible-gambling', requireAuth, (req: AuthenticatedReque
   }
 
   user.updatedAt = new Date().toISOString();
+  await saveUserRecord(user);
 
   res.json({
     success: true,
@@ -986,7 +1206,7 @@ const RegisterSchema = z.object({
   ageVerified: z.boolean().refine(val => val === true, 'You must be 18+ to create an account'),
 });
 
-app.post('/api/auth/register', (req: Request, res: Response) => {
+app.post('/api/auth/register', async (req: Request, res: Response) => {
   const result = RegisterSchema.safeParse(req.body);
   if (!result.success) {
     res.status(400).json({ error: result.error.message || 'Invalid registration data' });
@@ -995,12 +1215,11 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
   const { displayName, email, phone, password, country, currency } = result.data;
   const normalizedEmail = email.toLowerCase().trim();
 
-  // Check if email already registered
-  for (const u of users.values()) {
-    if (u.email.toLowerCase() === normalizedEmail) {
-      res.status(409).json({ error: 'An account with this email already exists. Please log in.' });
-      return;
-    }
+  // Check if email already registered (memory + KV)
+  const existing = await findUserByIdentifier(normalizedEmail);
+  if (existing) {
+    res.status(409).json({ error: 'An account with this email already exists. Please log in.' });
+    return;
   }
 
   const uid = `user_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -1028,11 +1247,10 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     updatedAt: new Date().toISOString(),
   };
 
-  users.set(uid, newUser);
-  userCredentials.set(normalizedEmail, { passwordHash });
+  await saveUserRecord(newUser, passwordHash);
 
   // Initial demo balance ledger entry
-  ledger.push({
+  await appendLedgerEntry({
     id: `led_${crypto.randomUUID()}`,
     userId: uid,
     type: 'topup',
@@ -1043,7 +1261,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     createdAt: new Date().toISOString(),
   });
 
-  const token = createSession(uid);
+  const token = await createSession(uid);
   res.json({ success: true, user: newUser, token });
 });
 
@@ -1052,44 +1270,34 @@ const LoginSchema = z.object({
   password: z.string().min(3, 'Password required'),
 });
 
-app.post('/api/auth/login', (req: Request, res: Response) => {
+app.post('/api/auth/login', async (req: Request, res: Response) => {
   const result = LoginSchema.safeParse(req.body);
   if (!result.success) {
     res.status(400).json({ error: 'Please enter valid login credentials' });
     return;
   }
   const { identifier, password } = result.data;
-  const normalized = identifier.toLowerCase().trim();
 
-  let matchedUser: UserProfile | undefined;
-  for (const u of users.values()) {
-    if (u.email.toLowerCase() === normalized || (u.phone && u.phone.trim() === identifier.trim())) {
-      matchedUser = u;
-      break;
-    }
-  }
-
-  if (!matchedUser) {
+  const found = await findUserByIdentifier(identifier);
+  if (!found) {
     res.status(401).json({ error: 'Account not found. Please create an account first.' });
     return;
   }
 
-  const cred = userCredentials.get(matchedUser.email.toLowerCase());
-  if (!cred || !verifyPassword(password, cred.passwordHash)) {
+  if (!verifyPassword(password, found.passwordHash)) {
     res.status(401).json({ error: 'Incorrect password. Please try again.' });
     return;
   }
 
-  const token = createSession(matchedUser.uid);
-  res.json({ success: true, user: matchedUser, token });
+  const token = await createSession(found.user.uid);
+  res.json({ success: true, user: found.user, token });
 });
 
-app.post('/api/auth/logout', (req: Request, res: Response) => {
+app.post('/api/auth/logout', async (req: Request, res: Response) => {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice('Bearer '.length).trim();
-    sessions.delete(token);
-    revokedTokens.add(token);
+    await revokeSessionToken(token);
   }
   res.json({ success: true });
 });
@@ -1106,7 +1314,7 @@ const DepositSchema = z.object({
   cryptoCoin: z.string().optional(),
 });
 
-app.post('/api/payments/deposit', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/payments/deposit', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const result = DepositSchema.safeParse(req.body);
   if (!result.success) {
     res.status(400).json({ error: result.error.message || 'Invalid deposit parameters' });
@@ -1137,9 +1345,10 @@ app.post('/api/payments/deposit', requireAuth, (req: AuthenticatedRequest, res: 
   // Transactionally credit user real balance
   user.balance += amountCents;
   user.updatedAt = new Date().toISOString();
+  await saveUserRecord(user);
 
   // Immutable append-only ledger entry
-  ledger.push({
+  await appendLedgerEntry({
     id: `led_${crypto.randomUUID()}`,
     userId,
     type: 'deposit',
@@ -1190,7 +1399,7 @@ const WithdrawSchema = z.object({
   accountName: z.string().optional(),
 });
 
-app.post('/api/payments/withdraw', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/payments/withdraw', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const result = WithdrawSchema.safeParse(req.body);
   if (!result.success) {
     res.status(400).json({ error: result.error.message || 'Invalid withdrawal parameters' });
@@ -1223,12 +1432,13 @@ app.post('/api/payments/withdraw', requireAuth, (req: AuthenticatedRequest, res:
   // Atomically deduct user real balance
   user.balance -= amountCents;
   user.updatedAt = new Date().toISOString();
+  await saveUserRecord(user);
 
   const paymentId = `wdr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const refCode = `WDR-${method.toUpperCase()}-${Math.floor(100000 + Math.random() * 900000)}`;
 
   // Append-only ledger record
-  ledger.push({
+  await appendLedgerEntry({
     id: `led_${crypto.randomUUID()}`,
     userId,
     type: 'withdrawal',
