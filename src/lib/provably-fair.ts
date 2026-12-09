@@ -42,58 +42,41 @@ export function getFlightDurationSeconds(crashPoint: number, growthRate: number 
 }
 
 /**
- * Generates SHA-256 hash using Web Crypto or Node Crypto
+ * Generates SHA-256 hash using universal Web Crypto API (Browser & Node 20+)
  */
 export async function sha256Hex(message: string): Promise<string> {
-  if (typeof window !== 'undefined' && window.crypto && window.crypto.subtle) {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(message);
-    const hashBuffer = await window.crypto.subtle.digest('SHA-256', data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  const webCrypto = globalThis.crypto;
+  if (!webCrypto?.subtle) {
+    throw new Error('Web Crypto API is unavailable in this environment');
   }
-  // Fallback / Node environment
-  const crypto = await import('node:crypto');
-  return crypto.createHash('sha256').update(message).digest('hex');
+  const encoder = new TextEncoder();
+  const data = encoder.encode(message);
+  const hashBuffer = await webCrypto.subtle.digest('SHA-256', data);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 /**
- * Computes HMAC-SHA256 hex string
+ * Computes HMAC-SHA256 hex string using universal Web Crypto API
  */
 export async function hmacSha256Hex(key: string, message: string): Promise<string> {
-  if (typeof window !== 'undefined' && window.crypto && window.crypto.subtle) {
-    const encoder = new TextEncoder();
-    const keyData = encoder.encode(key);
-    const msgData = encoder.encode(message);
-    const cryptoKey = await window.crypto.subtle.importKey(
-      'raw',
-      keyData,
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign']
-    );
-    const signature = await window.crypto.subtle.sign('HMAC', cryptoKey, msgData);
-    const sigArray = Array.from(new Uint8Array(signature));
-    return sigArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  const webCrypto = globalThis.crypto;
+  if (!webCrypto?.subtle) {
+    throw new Error('Web Crypto API is unavailable in this environment');
   }
-  // Node environment
-  const crypto = await import('node:crypto');
-  return crypto.createHmac('sha256', key).update(message).digest('hex');
-}
-
-/**
- * Synchronous HMAC-SHA256 for Node.js server engine
- */
-export function hmacSha256Node(key: string, message: string): string {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const crypto = require('crypto');
-  return crypto.createHmac('sha256', key).update(message).digest('hex');
-}
-
-export function sha256Node(message: string): string {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const crypto = require('crypto');
-  return crypto.createHash('sha256').update(message).digest('hex');
+  const encoder = new TextEncoder();
+  const keyData = encoder.encode(key);
+  const msgData = encoder.encode(message);
+  const cryptoKey = await webCrypto.subtle.importKey(
+    'raw',
+    keyData,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await webCrypto.subtle.sign('HMAC', cryptoKey, msgData);
+  const sigArray = Array.from(new Uint8Array(signature));
+  return sigArray.map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 /**
