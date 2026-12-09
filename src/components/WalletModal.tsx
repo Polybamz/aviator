@@ -17,6 +17,7 @@ interface WalletModalProps {
   isOpen: boolean;
   onClose: () => void;
   user: UserProfile;
+  authToken: string;
   ledger: LedgerEntryDoc[];
   onTopUpDemo: () => Promise<void>;
   onRefreshUser: () => Promise<void>;
@@ -27,6 +28,7 @@ export const WalletModal: React.FC<WalletModalProps> = ({
   isOpen,
   onClose,
   user,
+  authToken,
   ledger,
   onTopUpDemo,
   onRefreshUser,
@@ -75,9 +77,11 @@ export const WalletModal: React.FC<WalletModalProps> = ({
     try {
       const res = await fetch('/api/payments/deposit', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
         body: JSON.stringify({
-          userId: user.uid,
           method: depositMethod,
           amountCents,
           currency: 'USD',
@@ -111,9 +115,11 @@ export const WalletModal: React.FC<WalletModalProps> = ({
     try {
       const res = await fetch('/api/payments/withdraw', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
         body: JSON.stringify({
-          userId: user.uid,
           method: withdrawMethod,
           amountCents,
           currency: 'USD',

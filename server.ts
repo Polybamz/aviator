@@ -1,4 +1,4 @@
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,17 +24,103 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.use(express.json());
 
-// CORS and Resilient Headers Middleware
+// Same-Origin CORS Middleware (never emits wildcard * on authenticated routes)
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  if (origin && host) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host === host) {
+        res.header('Access-Control-Allow-Origin', origin);
+        res.header('Vary', 'Origin');
+        res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+      }
+    } catch {
+      // Ignore malformed Origin headers
+    }
+  }
   if (req.method === 'OPTIONS') {
-    res.sendStatus(200);
+    res.sendStatus(204);
     return;
   }
   next();
 });
+
+// Password Hashing & Session Management
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  const actualBuf = crypto.scryptSync(password, salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+interface SessionRecord {
+  uid: string;
+  expiresAt: number;
+}
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const sessions = new Map<string, SessionRecord>();
+
+function createSession(uid: string): string {
+  const token = crypto.randomBytes(32).toString('hex');
+  sessions.set(token, {
+    uid,
+    expiresAt: Date.now() + SESSION_TTL_MS,
+  });
+  return token;
+}
+
+interface AuthenticatedRequest extends Request {
+  authUser?: UserProfile;
+  authToken?: string;
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  const session = sessions.get(token);
+  if (!session || session.expiresAt < Date.now()) {
+    if (session) sessions.delete(token);
+    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    return;
+  }
+
+  const user = users.get(session.uid);
+  if (!user) {
+    sessions.delete(token);
+    res.status(401).json({ error: 'Account not found. Please sign in again.' });
+    return;
+  }
+
+  req.authUser = user;
+  req.authToken = token;
+  next();
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || req.authUser.role !== 'admin') {
+    res.status(403).json({ error: 'Administrator privileges required.' });
+    return;
+  }
+  next();
+}
 
 // In-Memory Data Store (Acts as Server-Authoritative DB / Firestore mirror)
 const users = new Map<string, UserProfile>();
@@ -52,64 +138,59 @@ let roundNonceCounter = 1000;
 let currentRoundId = '';
 const REAL_MONEY_ENABLED = true; // Enabled for MoMo, OM, and Crypto deposits/withdrawals
 
-// Default Admin user ID for demo purposes
-const DEFAULT_USER_ID = 'demo_pilot_01';
+// Default Demo Pilot ID (standard user role, only accessible by authenticating)
+const DEFAULT_DEMO_USER_ID = 'demo_pilot_01';
 
-// Seed initial default user
-function getOrCreateUser(uid: string = DEFAULT_USER_ID): UserProfile {
-  let user = users.get(uid);
-  if (!user) {
-    user = {
-      uid,
-      email: uid === DEFAULT_USER_ID ? 'pilot@aviator.casino' : `${uid}@player.local`,
-      phone: uid === DEFAULT_USER_ID ? '+233241234567' : undefined,
-      displayName: uid === DEFAULT_USER_ID ? 'Captain Ace' : `Player_${uid.slice(-4)}`,
-      country: 'GH',
-      currency: 'USD',
-      balance: 5000, // Starts with $50.00 real balance funded
-      demoBalance: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS, // 1,000 demo credits ($1,000.00)
-      isRealMoney: false,
-      isVerified: true,
-      ageVerified: true,
-      dateOfBirth: '1995-04-12',
-      kycStatus: 'verified',
-      role: uid === DEFAULT_USER_ID ? 'admin' : 'user',
-      selfExcludedUntil: null,
-      dailyDepositLimit: 100000,
-      dailyLossLimit: 50000,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    users.set(uid, user);
-    userCredentials.set(user.email.toLowerCase(), {
-      passwordHash: crypto.createHash('sha256').update('pilot123').digest('hex'),
-    });
+// Seed initial demo pilot account on server boot
+function seedInitialDemoPilot() {
+  if (users.has(DEFAULT_DEMO_USER_ID)) return;
+  const user: UserProfile = {
+    uid: DEFAULT_DEMO_USER_ID,
+    email: 'pilot@aviator.casino',
+    phone: '+233241234567',
+    displayName: 'Captain Ace',
+    country: 'GH',
+    currency: 'USD',
+    balance: 5000, // Starts with $50.00 real balance funded
+    demoBalance: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS, // 1,000 demo credits ($1,000.00)
+    isRealMoney: false,
+    isVerified: true,
+    ageVerified: true,
+    dateOfBirth: '1995-04-12',
+    kycStatus: 'verified',
+    role: 'user',
+    selfExcludedUntil: null,
+    dailyDepositLimit: 100000,
+    dailyLossLimit: 50000,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  users.set(DEFAULT_DEMO_USER_ID, user);
+  userCredentials.set(user.email.toLowerCase(), {
+    passwordHash: hashPassword('pilot123'),
+  });
 
-    // Initial ledger entry
-    ledger.push({
-      id: `led_${crypto.randomUUID()}`,
-      userId: uid,
-      type: 'topup',
-      amount: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
-      balanceAfter: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
-      refId: 'genesis_balance',
-      isDemo: true,
-      createdAt: new Date().toISOString(),
-    });
+  ledger.push({
+    id: `led_${crypto.randomUUID()}`,
+    userId: DEFAULT_DEMO_USER_ID,
+    type: 'topup',
+    amount: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
+    balanceAfter: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
+    refId: 'genesis_balance',
+    isDemo: true,
+    createdAt: new Date().toISOString(),
+  });
 
-    // Real funds initial deposit ledger entry
-    ledger.push({
-      id: `led_${crypto.randomUUID()}`,
-      userId: uid,
-      type: 'deposit',
-      amount: 5000,
-      balanceAfter: 5000,
-      refId: 'welcome_momo_deposit',
-      isDemo: false,
-      createdAt: new Date().toISOString(),
-    });
-  }
-  return user;
+  ledger.push({
+    id: `led_${crypto.randomUUID()}`,
+    userId: DEFAULT_DEMO_USER_ID,
+    type: 'deposit',
+    amount: 5000,
+    balanceAfter: 5000,
+    refId: 'welcome_momo_deposit',
+    isDemo: false,
+    createdAt: new Date().toISOString(),
+  });
 }
 
 // Provably Fair Round Generation
@@ -242,16 +323,21 @@ function syncRounds() {
             if (!bet.userId.startsWith('bot_')) {
               const u = users.get(bet.userId);
               if (u) {
-                u.demoBalance += payout;
+                if (bet.isDemo) {
+                  u.demoBalance += payout;
+                } else {
+                  u.balance += payout;
+                }
                 u.updatedAt = new Date().toISOString();
+                round.totalPayout += payout;
                 ledger.push({
                   id: `led_${crypto.randomUUID()}`,
                   userId: u.uid,
                   type: 'payout',
                   amount: payout,
-                  balanceAfter: u.demoBalance,
+                  balanceAfter: bet.isDemo ? u.demoBalance : u.balance,
                   refId: bet.betId,
-                  isDemo: true,
+                  isDemo: bet.isDemo,
                   createdAt: new Date().toISOString(),
                 });
               }
@@ -306,7 +392,7 @@ setInterval(() => {
 
 // Initialize system
 syncRounds();
-getOrCreateUser(DEFAULT_USER_ID);
+seedInitialDemoPilot();
 
 /* ----------------------------------------------------
    API ROUTES
@@ -399,10 +485,10 @@ app.get('/api/bets/round/:roundId', (req: Request, res: Response) => {
   res.json({ bets: roundBets });
 });
 
-// User Profile & Ledger Balance
-app.get('/api/user/profile', (req: Request, res: Response) => {
-  const userId = (req.query.userId as string) || DEFAULT_USER_ID;
-  const user = getOrCreateUser(userId);
+// User Profile & Ledger Balance (Authenticated)
+app.get('/api/user/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const user = req.authUser!;
+  const userId = user.uid;
   const userLedger = ledger
     .filter(l => l.userId === userId)
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
@@ -421,9 +507,8 @@ app.get('/api/user/profile', (req: Request, res: Response) => {
   });
 });
 
-// Place Bet (Server-Authoritative, Idempotent, Integer Math)
+// Place Bet (Authenticated, Server-Authoritative, Idempotent, Integer Math)
 const PlaceBetSchema = z.object({
-  userId: z.string().min(1).default(DEFAULT_USER_ID),
   roundId: z.string().min(1),
   panelIndex: z.union([z.literal(1), z.literal(2)]),
   amountCents: z.number().int().positive(),
@@ -432,7 +517,7 @@ const PlaceBetSchema = z.object({
   isDemo: z.boolean().default(true),
 });
 
-app.post('/api/bets/place', (req: Request, res: Response) => {
+app.post('/api/bets/place', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   syncRounds();
   const parseResult = PlaceBetSchema.safeParse(req.body);
   if (!parseResult.success) {
@@ -440,14 +525,17 @@ app.post('/api/bets/place', (req: Request, res: Response) => {
     return;
   }
 
-  const { userId, roundId, panelIndex, amountCents, autoCashout, idempotencyKey, isDemo } =
+  const user = req.authUser!;
+  const userId = user.uid;
+  const { roundId, panelIndex, amountCents, autoCashout, idempotencyKey, isDemo } =
     parseResult.data;
 
   // Idempotency check
   if (idempotencyKeys.has(idempotencyKey)) {
-    const existingBet = Array.from(bets.values()).find(b => b.idempotencyKey === idempotencyKey);
+    const existingBet = Array.from(bets.values()).find(
+      b => b.idempotencyKey === idempotencyKey && b.userId === userId
+    );
     if (existingBet) {
-      const user = getOrCreateUser(userId);
       res.json({
         success: true,
         bet: existingBet,
@@ -468,8 +556,6 @@ app.post('/api/bets/place', (req: Request, res: Response) => {
   }
   userLastBetTime.set(userId, now);
 
-  // Validate user
-  const user = getOrCreateUser(userId);
   if (user.selfExcludedUntil && new Date(user.selfExcludedUntil).getTime() > now) {
     res.status(403).json({ error: 'Account is under self-exclusion cooling-off period.' });
     return;
@@ -562,13 +648,12 @@ app.post('/api/bets/place', (req: Request, res: Response) => {
   });
 });
 
-// Cash Out (Strictly Server-Authoritative)
+// Cash Out (Authenticated, Strictly Server-Authoritative)
 const CashoutSchema = z.object({
   betId: z.string().min(1),
-  userId: z.string().min(1).default(DEFAULT_USER_ID),
 });
 
-app.post('/api/bets/cashout', (req: Request, res: Response) => {
+app.post('/api/bets/cashout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   syncRounds();
   const parseResult = CashoutSchema.safeParse(req.body);
   if (!parseResult.success) {
@@ -576,7 +661,9 @@ app.post('/api/bets/cashout', (req: Request, res: Response) => {
     return;
   }
 
-  const { betId, userId } = parseResult.data;
+  const user = req.authUser!;
+  const userId = user.uid;
+  const { betId } = parseResult.data;
   const now = Date.now();
 
   const bet = bets.get(betId);
@@ -627,7 +714,6 @@ app.post('/api/bets/cashout', (req: Request, res: Response) => {
     payoutAmount = GAME_CONFIG.MAX_PAYOUT_CENTS;
   }
 
-  const user = getOrCreateUser(userId);
   if (bet.isDemo) {
     user.demoBalance += payoutAmount;
   } else {
@@ -664,9 +750,10 @@ app.post('/api/bets/cashout', (req: Request, res: Response) => {
   });
 });
 
-// Top Up Play-Money Demo Credits (Rate-Limited, e.g. once every 10s)
-app.post('/api/wallet/topup', (req: Request, res: Response) => {
-  const userId = (req.body.userId as string) || DEFAULT_USER_ID;
+// Top Up Play-Money Demo Credits (Authenticated, Rate-Limited)
+app.post('/api/wallet/topup', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const user = req.authUser!;
+  const userId = user.uid;
   const now = Date.now();
   const lastTopup = userLastTopupTime.get(userId) || 0;
 
@@ -678,7 +765,6 @@ app.post('/api/wallet/topup', (req: Request, res: Response) => {
   }
 
   userLastTopupTime.set(userId, now);
-  const user = getOrCreateUser(userId);
   const topupAmount = GAME_CONFIG.TOP_UP_DEMO_AMOUNT_CENTS; // $1,000.00
   user.demoBalance += topupAmount;
   user.updatedAt = new Date().toISOString();
@@ -731,16 +817,28 @@ app.post('/api/verify', (req: Request, res: Response) => {
   });
 });
 
-// Responsible Gambling Settings Update
-app.post('/api/user/responsible-gambling', (req: Request, res: Response) => {
-  const { userId = DEFAULT_USER_ID, dailyDepositLimit, dailyLossLimit, selfExcludeHours } = req.body;
-  const user = getOrCreateUser(userId);
+// Responsible Gambling Settings Update (Authenticated)
+const ResponsibleGamblingSchema = z.object({
+  dailyDepositLimit: z.number().int().min(0).max(100000000).optional(),
+  dailyLossLimit: z.number().int().min(0).max(100000000).optional(),
+  selfExcludeHours: z.number().int().min(1).max(8760).optional(),
+});
 
-  if (dailyDepositLimit !== undefined) user.dailyDepositLimit = Math.max(0, Number(dailyDepositLimit));
-  if (dailyLossLimit !== undefined) user.dailyLossLimit = Math.max(0, Number(dailyLossLimit));
+app.post('/api/user/responsible-gambling', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const parseResult = ResponsibleGamblingSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    res.status(400).json({ error: parseResult.error.message });
+    return;
+  }
 
-  if (selfExcludeHours && Number(selfExcludeHours) > 0) {
-    const excludeUntil = new Date(Date.now() + Number(selfExcludeHours) * 3600 * 1000).toISOString();
+  const user = req.authUser!;
+  const { dailyDepositLimit, dailyLossLimit, selfExcludeHours } = parseResult.data;
+
+  if (dailyDepositLimit !== undefined) user.dailyDepositLimit = dailyDepositLimit;
+  if (dailyLossLimit !== undefined) user.dailyLossLimit = dailyLossLimit;
+
+  if (selfExcludeHours && selfExcludeHours > 0) {
+    const excludeUntil = new Date(Date.now() + selfExcludeHours * 3600 * 1000).toISOString();
     user.selfExcludedUntil = excludeUntil;
   }
 
@@ -752,8 +850,8 @@ app.post('/api/user/responsible-gambling', (req: Request, res: Response) => {
   });
 });
 
-// Admin Dashboard Overview & Config
-app.get('/api/admin/overview', (_req: Request, res: Response) => {
+// Admin Dashboard Overview & Config (Authenticated Admin Only)
+app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   let totalWagered = 0;
   let totalPayout = 0;
 
@@ -780,7 +878,7 @@ app.get('/api/admin/overview', (_req: Request, res: Response) => {
       .slice(-15)
       .map(r => ({
         ...r,
-        secret: roundSecrets.get(r.roundId),
+        secret: r.status === 'crashed' ? roundSecrets.get(r.roundId) : undefined,
       })),
   });
 });
@@ -816,7 +914,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
   }
 
   const uid = `user_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  const passwordHash = crypto.createHash('sha256').update(password).digest('hex');
+  const passwordHash = hashPassword(password);
 
   const newUser: UserProfile = {
     uid,
@@ -855,7 +953,8 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     createdAt: new Date().toISOString(),
   });
 
-  res.json({ success: true, user: newUser });
+  const token = createSession(uid);
+  res.json({ success: true, user: newUser, token });
 });
 
 const LoginSchema = z.object({
@@ -871,7 +970,6 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
   }
   const { identifier, password } = result.data;
   const normalized = identifier.toLowerCase().trim();
-  const passwordHash = crypto.createHash('sha256').update(password).digest('hex');
 
   let matchedUser: UserProfile | undefined;
   for (const u of users.values()) {
@@ -887,38 +985,51 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
   }
 
   const cred = userCredentials.get(matchedUser.email.toLowerCase());
-  if (!cred || cred.passwordHash !== passwordHash) {
+  if (!cred || !verifyPassword(password, cred.passwordHash)) {
     res.status(401).json({ error: 'Incorrect password. Please try again.' });
     return;
   }
 
-  res.json({ success: true, user: matchedUser });
+  const token = createSession(matchedUser.uid);
+  res.json({ success: true, user: matchedUser, token });
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice('Bearer '.length).trim();
+    sessions.delete(token);
+  }
+  res.json({ success: true });
 });
 
 /* ----------------------------------------------------
    MOBILE MONEY & CRYPTO PAYMENTS (MOMO, OM, ETC.)
 ---------------------------------------------------- */
 const DepositSchema = z.object({
-  userId: z.string().min(1),
   method: z.enum(['momo', 'om', 'airtel', 'crypto', 'bank']),
-  amountCents: z.number().int().min(100, 'Minimum deposit is $1.00 / 600 XAF'),
+  amountCents: z.number().int().min(100, 'Minimum deposit is $1.00 / 600 XAF').max(10000000),
   currency: z.string().default('USD'),
   phoneNumber: z.string().optional(),
   cryptoAddress: z.string().optional(),
   cryptoCoin: z.string().optional(),
 });
 
-app.post('/api/payments/deposit', (req: Request, res: Response) => {
+app.post('/api/payments/deposit', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const result = DepositSchema.safeParse(req.body);
   if (!result.success) {
     res.status(400).json({ error: result.error.message || 'Invalid deposit parameters' });
     return;
   }
 
-  const { userId, method, amountCents, currency, phoneNumber, cryptoAddress, cryptoCoin } = result.data;
-  const user = users.get(userId);
-  if (!user) {
-    res.status(404).json({ error: 'User not found' });
+  const user = req.authUser!;
+  const userId = user.uid;
+  const { method, amountCents, currency, phoneNumber, cryptoAddress, cryptoCoin } = result.data;
+
+  if (user.dailyDepositLimit !== undefined && amountCents > user.dailyDepositLimit) {
+    res.status(400).json({
+      error: `Deposit exceeds your daily limit of $${(user.dailyDepositLimit / 100).toFixed(2)}.`,
+    });
     return;
   }
 
@@ -971,7 +1082,7 @@ app.post('/api/payments/deposit', (req: Request, res: Response) => {
     success: true,
     payment: tx,
     newBalance: user.balance,
-    message: method === 'momo' 
+    message: method === 'momo'
       ? `MTN MoMo push notification approved! Credited $${(amountCents / 100).toFixed(2)} to real balance.`
       : method === 'om'
       ? `Orange Money payment confirmed! Credited $${(amountCents / 100).toFixed(2)} to real balance.`
@@ -980,28 +1091,24 @@ app.post('/api/payments/deposit', (req: Request, res: Response) => {
 });
 
 const WithdrawSchema = z.object({
-  userId: z.string().min(1),
   method: z.enum(['momo', 'om', 'airtel', 'crypto', 'bank']),
-  amountCents: z.number().int().min(200, 'Minimum withdrawal is $2.00 / 1200 XAF'),
+  amountCents: z.number().int().min(200, 'Minimum withdrawal is $2.00 / 1200 XAF').max(10000000),
   currency: z.string().default('USD'),
   phoneNumber: z.string().optional(),
   cryptoAddress: z.string().optional(),
   accountName: z.string().optional(),
 });
 
-app.post('/api/payments/withdraw', (req: Request, res: Response) => {
+app.post('/api/payments/withdraw', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const result = WithdrawSchema.safeParse(req.body);
   if (!result.success) {
     res.status(400).json({ error: result.error.message || 'Invalid withdrawal parameters' });
     return;
   }
 
-  const { userId, method, amountCents, currency, phoneNumber, cryptoAddress, accountName } = result.data;
-  const user = users.get(userId);
-  if (!user) {
-    res.status(404).json({ error: 'User not found' });
-    return;
-  }
+  const user = req.authUser!;
+  const userId = user.uid;
+  const { method, amountCents, currency, phoneNumber, cryptoAddress, accountName } = result.data;
 
   if (user.balance < amountCents) {
     res.status(400).json({

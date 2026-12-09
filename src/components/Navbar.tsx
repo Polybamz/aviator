@@ -64,7 +64,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     ? isRealActive
       ? user.balance
       : user.demoBalance
-    : 100000;
+    : 0;
 
   return (
     <>
@@ -129,7 +129,10 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Desktop Provably Fair Button */}
             <button
               type="button"
-              onClick={onOpenProvablyFair}
+              onClick={() => {
+                if (!user) onOpenAuth();
+                else onOpenProvablyFair();
+              }}
               className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-700/80 text-xs font-bold text-zinc-300 hover:text-white hover:border-zinc-500 transition cursor-pointer"
             >
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
@@ -280,10 +283,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </span>
               </div>
             ) : (
-              <div className="p-3.5 bg-gradient-to-r from-red-950/60 to-zinc-950 border border-red-500/30 rounded-2xl flex items-center justify-between">
+              <div className="p-3.5 bg-gradient-to-r from-red-950/60 to-zinc-950 border border-red-500/30 rounded-2xl flex items-center justify-between gap-2">
                 <div>
-                  <span className="font-bold text-white text-sm block">Guest Demo Pilot</span>
-                  <span className="text-xs text-zinc-400">Play demo risk-free or register for real cash</span>
+                  <span className="font-bold text-white text-sm block">Sign In Required</span>
+                  <span className="text-xs text-zinc-400">Create an account or log in to access Aviator Crash</span>
                 </div>
                 <button
                   type="button"
@@ -291,7 +294,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     setIsMobileMenuOpen(false);
                     onOpenAuth();
                   }}
-                  className="px-3 py-1.5 rounded-xl bg-red-600 font-bold text-white text-xs shadow-md shadow-red-600/30 active:scale-95"
+                  className="px-3 py-1.5 rounded-xl bg-red-600 font-bold text-white text-xs shadow-md shadow-red-600/30 active:scale-95 shrink-0"
                 >
                   Login / Sign Up
                 </button>
@@ -322,7 +325,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 type="button"
                 onClick={() => {
                   setIsMobileMenuOpen(false);
-                  onOpenProvablyFair();
+                  if (!user) onOpenAuth();
+                  else onOpenProvablyFair();
                 }}
                 className="p-3 rounded-2xl bg-zinc-800/80 border border-zinc-700/60 flex items-center gap-2.5 text-left active:scale-98 transition"
               >

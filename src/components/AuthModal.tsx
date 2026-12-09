@@ -16,7 +16,7 @@ import type { UserProfile } from '../types/game.ts';
 interface AuthModalProps {
   isOpen: boolean;
   onClose?: () => void;
-  onAuthSuccess: (user: UserProfile) => void;
+  onAuthSuccess: (user: UserProfile, token: string) => void;
   canDismiss?: boolean;
 }
 
@@ -85,7 +85,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error(data.error || 'Failed to create account');
         }
 
-        onAuthSuccess(data.user);
+        onAuthSuccess(data.user, data.token);
         if (onClose) onClose();
       } else {
         const res = await fetch('/api/auth/login', {
@@ -102,7 +102,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error(data.error || 'Invalid credentials');
         }
 
-        onAuthSuccess(data.user);
+        onAuthSuccess(data.user, data.token);
         if (onClose) onClose();
       }
     } catch (err: unknown) {
@@ -126,7 +126,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       });
       const data = await res.json();
       if (res.ok) {
-        onAuthSuccess(data.user);
+        onAuthSuccess(data.user, data.token);
         if (onClose) onClose();
       } else {
         throw new Error(data.error);

@@ -5,16 +5,28 @@ interface LiveBetsPanelProps {
   currentRoundBets: BetDoc[];
   myRecentBets: BetDoc[];
   currentMultiplier: number;
+  isAuthenticated?: boolean;
+  onRequireAuth?: () => void;
 }
 
 export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
   currentRoundBets,
   myRecentBets,
   currentMultiplier: _currentMultiplier,
+  isAuthenticated = false,
+  onRequireAuth,
 }) => {
   const [tab, setTab] = useState<'all' | 'my'>('all');
 
   const totalWageredCents = currentRoundBets.reduce((acc, b) => acc + b.amount, 0);
+
+  const handleTabChange = (nextTab: 'all' | 'my') => {
+    if (nextTab === 'my' && !isAuthenticated) {
+      if (onRequireAuth) onRequireAuth();
+      return;
+    }
+    setTab(nextTab);
+  };
 
   return (
     <div className="w-full lg:w-80 bg-zinc-900/90 border border-zinc-800/80 rounded-2xl flex flex-col h-[520px] lg:h-auto shadow-xl backdrop-blur-md overflow-hidden">
@@ -23,7 +35,7 @@ export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
         <div className="flex items-center gap-1.5 bg-zinc-900 p-1 rounded-xl border border-zinc-800">
           <button
             type="button"
-            onClick={() => setTab('all')}
+            onClick={() => handleTabChange('all')}
             className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
               tab === 'all'
                 ? 'bg-zinc-800 text-white shadow-sm'
@@ -34,7 +46,7 @@ export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setTab('my')}
+            onClick={() => handleTabChange('my')}
             className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
               tab === 'my'
                 ? 'bg-zinc-800 text-white shadow-sm'

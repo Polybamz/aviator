@@ -5,8 +5,6 @@ import {
   History as HistoryIcon,
   Wallet as WalletIcon,
   X,
-  ArrowUpRight,
-  ShieldCheck,
 } from 'lucide-react';
 import { Navbar } from './components/Navbar.tsx';
 import { RoundHistoryStrip } from './components/RoundHistoryStrip.tsx';
@@ -27,28 +25,22 @@ import type {
 } from './types/game.ts';
 
 export default function App() {
-  const [user, setUser] = useState<UserProfile | null>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('aviator_user_session');
-      if (saved) {
-        try {
-          return JSON.parse(saved);
-        } catch {
-          // ignore
-        }
-      }
-    }
-    return null;
-  });
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
 
   // Default mode is always 'demo' until user logs in and specifically switches to 'real'
   const [activePlayMode, setActivePlayMode] = useState<'real' | 'demo'>('demo');
-  const [guestDemoBalance, setGuestDemoBalance] = useState<number>(100000);
 
   const [isMobileLiveBetsOpen, setIsMobileLiveBetsOpen] = useState<boolean>(false);
 
   // Invariant: Unauthenticated users are strictly locked to 'demo'
   const effectivePlayMode: 'real' | 'demo' = user ? activePlayMode : 'demo';
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem('aviator_user_session');
+    }
+  }, []);
 
   useEffect(() => {
     if (!user && activePlayMode !== 'demo') {
@@ -110,16 +102,39 @@ export default function App() {
     }
   }, []);
 
+  const clearAuthSession = useCallback(() => {
+    setUser(null);
+    setAuthToken(null);
+    setLedger([]);
+    setMyRecentBets([]);
+    setPanel1Bet(null);
+    setPanel2Bet(null);
+    setActivePlayMode('demo');
+    setIsWalletOpen(false);
+    setIsResponsibleGamingOpen(false);
+    setIsAdminOpen(false);
+    setIsProvablyFairOpen(false);
+    setIsMobileLiveBetsOpen(false);
+    setIsAuthOpen(true);
+  }, []);
+
   // Fetch current user and ledger
   const fetchUserProfile = useCallback(async () => {
-    if (!user) return;
+    if (!user || !authToken) return;
     try {
-      const res = await safeFetch(`/api/user/profile?userId=${encodeURIComponent(user.uid)}`);
+      const res = await safeFetch('/api/user/profile', {
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      if (res && res.status === 401) {
+        clearAuthSession();
+        return;
+      }
       if (res && res.ok) {
         const data = await res.json();
         if (data.user) {
           setUser(data.user);
-          localStorage.setItem('aviator_user_session', JSON.stringify(data.user));
         }
         if (data.ledger) setLedger(data.ledger);
         if (data.recentBets) setMyRecentBets(data.recentBets);
@@ -128,7 +143,7 @@ export default function App() {
     } catch {
       // Quiet retry on next cycle
     }
-  }, [user?.uid]);
+  }, [user?.uid, authToken, clearAuthSession]);
 
   // Fetch rounds and active game state
   const fetchGameState = useCallback(async () => {
@@ -217,18 +232,26 @@ export default function App() {
   }, [syncServerTime, fetchGameState, fetchUserProfile, fetchRoundBets, user?.uid]);
 
   // Handle Authentication Success (Register or Login)
-  const handleAuthSuccess = (authenticatedUser: UserProfile) => {
+  const handleAuthSuccess = (authenticatedUser: UserProfile, token: string) => {
     setUser(authenticatedUser);
-    localStorage.setItem('aviator_user_session', JSON.stringify(authenticatedUser));
+    setAuthToken(token);
     setIsAuthOpen(false);
   };
 
-  const handleLogout = () => {
-    setUser(null);
-    localStorage.removeItem('aviator_user_session');
-    setPanel1Bet(null);
-    setPanel2Bet(null);
-    setIsAuthOpen(true);
+  const handleLogout = async () => {
+    if (authToken) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+          },
+        });
+      } catch {
+        // Ignore network error during logout cleanup
+      }
+    }
+    clearAuthSession();
   };
 
   // Place Bet Handler
@@ -237,21 +260,22 @@ export default function App() {
     amountCents: number,
     autoCashout?: number
   ): Promise<BetDoc | null> => {
-    if (!user) {
+    if (!user || !authToken) {
       setIsAuthOpen(true);
       return null;
     }
     if (!currentRound) throw new Error('No active round');
 
-    const uid = user.uid;
     const idempotencyKey = `idemp_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
     const isDemoBet = effectivePlayMode === 'demo';
 
     const res = await fetch('/api/bets/place', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
       body: JSON.stringify({
-        userId: uid,
         roundId: currentRound.roundId,
         panelIndex,
         amountCents,
@@ -260,6 +284,11 @@ export default function App() {
         isDemo: isDemoBet,
       }),
     });
+
+    if (res.status === 401) {
+      clearAuthSession();
+      throw new Error('Session expired. Please sign in again.');
+    }
 
     const data = await res.json();
     if (!res.ok) {
@@ -276,19 +305,26 @@ export default function App() {
 
   // Cash Out Handler
   const handleCashout = async (betId: string): Promise<boolean> => {
-    if (!user) {
+    if (!user || !authToken) {
       setIsAuthOpen(true);
       return false;
     }
 
     const res = await fetch('/api/bets/cashout', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
       body: JSON.stringify({
         betId,
-        userId: user.uid,
       }),
     });
+
+    if (res.status === 401) {
+      clearAuthSession();
+      throw new Error('Session expired. Please sign in again.');
+    }
 
     const data = await res.json();
     if (!res.ok) {
@@ -327,12 +363,22 @@ export default function App() {
 
   // Demo Top-Up Handler
   const handleTopUpDemo = async () => {
-    if (!user) return;
+    if (!user || !authToken) {
+      setIsAuthOpen(true);
+      return;
+    }
     const res = await fetch('/api/wallet/topup', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: user.uid }),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
     });
+
+    if (res.status === 401) {
+      clearAuthSession();
+      throw new Error('Session expired. Please sign in again.');
+    }
 
     const data = await res.json();
     if (!res.ok) {
@@ -348,15 +394,23 @@ export default function App() {
     dailyLossLimit?: number;
     selfExcludeHours?: number;
   }) => {
-    if (!user) return;
+    if (!user || !authToken) {
+      setIsAuthOpen(true);
+      return;
+    }
     const res = await fetch('/api/user/responsible-gambling', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: user.uid,
-        ...settings,
-      }),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify(settings),
     });
+
+    if (res.status === 401) {
+      clearAuthSession();
+      throw new Error('Session expired. Please sign in again.');
+    }
 
     const data = await res.json();
     if (!res.ok) {
@@ -367,6 +421,10 @@ export default function App() {
   };
 
   const handleSelectHistoryRound = (round: RoundDoc) => {
+    if (!user) {
+      setIsAuthOpen(true);
+      return;
+    }
     setSelectedRoundForVerify(round);
     setIsProvablyFairOpen(true);
   };
@@ -400,6 +458,10 @@ export default function App() {
           }
         }}
         onOpenProvablyFair={() => {
+          if (!user) {
+            setIsAuthOpen(true);
+            return;
+          }
           setSelectedRoundForVerify(null);
           setIsProvablyFairOpen(true);
         }}
@@ -410,13 +472,23 @@ export default function App() {
             setIsResponsibleGamingOpen(true);
           }
         }}
-        onOpenAdmin={() => setIsAdminOpen(true)}
+        onOpenAdmin={() => {
+          if (!user || user.role !== 'admin') {
+            setIsAuthOpen(true);
+            return;
+          }
+          setIsAdminOpen(true);
+        }}
         onOpenAuth={() => setIsAuthOpen(true)}
         onLogout={handleLogout}
       />
 
-      {/* Main Game Arena */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-3 sm:p-5 flex flex-col gap-4">
+      {/* Main Game Arena (locked when unauthenticated) */}
+      <main
+        className={`flex-1 max-w-7xl w-full mx-auto p-3 sm:p-5 flex flex-col gap-4 transition ${
+          !user ? 'pointer-events-none select-none opacity-35 blur-[2px]' : ''
+        }`}
+      >
         {/* Unauthenticated Quick Banner */}
         {!user && (
           <div className="p-3.5 bg-gradient-to-r from-red-950/80 via-zinc-900 to-zinc-900 border border-red-500/40 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-3 shadow-xl">
@@ -486,6 +558,8 @@ export default function App() {
                   <CompactAllBetsPanel
                     currentRoundBets={roundBets}
                     myRecentBets={myRecentBets}
+                    isAuthenticated={user !== null}
+                    onRequireAuth={() => setIsAuthOpen(true)}
                   />
                 </div>
 
@@ -515,13 +589,15 @@ export default function App() {
               currentRoundBets={roundBets}
               myRecentBets={myRecentBets}
               currentMultiplier={currentMultiplier}
+              isAuthenticated={user !== null}
+              onRequireAuth={() => setIsAuthOpen(true)}
             />
           </div>
         </div>
       </main>
 
       {/* Mobile Bottom Sheet for Live Bets & My Bets */}
-      {isMobileLiveBetsOpen && (
+      {user && isMobileLiveBetsOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex flex-col justify-end bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
           <div className="w-full bg-zinc-900 border-t border-zinc-700/80 rounded-t-3xl p-4 shadow-2xl flex flex-col max-h-[82vh] overflow-hidden pb-safe animate-in slide-in-from-bottom duration-250">
             <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
@@ -542,6 +618,8 @@ export default function App() {
                 currentRoundBets={roundBets}
                 myRecentBets={myRecentBets}
                 currentMultiplier={currentMultiplier}
+                isAuthenticated={user !== null}
+                onRequireAuth={() => setIsAuthOpen(true)}
               />
             </div>
           </div>
@@ -549,7 +627,11 @@ export default function App() {
       )}
 
       {/* Mobile Bottom Thumb Navigation Bar */}
-      <nav className="sm:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0a0d14]/95 border-t border-zinc-800/80 backdrop-blur-md px-3 py-1.5 pb-safe select-none">
+      <nav
+        className={`sm:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0a0d14]/95 border-t border-zinc-800/80 backdrop-blur-md px-3 py-1.5 pb-safe select-none ${
+          !user ? 'pointer-events-none opacity-40' : ''
+        }`}
+      >
         <div className="grid grid-cols-4 items-center text-center">
           <button
             type="button"
@@ -565,7 +647,10 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setIsMobileLiveBetsOpen(true)}
+            onClick={() => {
+              if (!user) setIsAuthOpen(true);
+              else setIsMobileLiveBetsOpen(true);
+            }}
             className="flex flex-col items-center justify-center py-1 text-zinc-400 hover:text-zinc-200 active:scale-95 transition relative cursor-pointer"
           >
             <Users className="w-4 h-4" />
@@ -616,6 +701,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                if (!user) {
+                  setIsAuthOpen(true);
+                  return;
+                }
                 setSelectedRoundForVerify(null);
                 setIsProvablyFairOpen(true);
               }}
@@ -649,17 +738,20 @@ export default function App() {
 
       {/* Modals */}
       <AuthModal
-        isOpen={isAuthOpen}
-        onClose={() => setIsAuthOpen(false)}
+        isOpen={!user || isAuthOpen}
+        onClose={() => {
+          if (user) setIsAuthOpen(false);
+        }}
         onAuthSuccess={handleAuthSuccess}
         canDismiss={user !== null}
       />
 
-      {user && (
+      {user && authToken && (
         <WalletModal
           isOpen={isWalletOpen}
           onClose={() => setIsWalletOpen(false)}
           user={user}
+          authToken={authToken}
           ledger={ledger}
           onTopUpDemo={handleTopUpDemo}
           onRefreshUser={fetchUserProfile}
@@ -676,16 +768,21 @@ export default function App() {
         />
       )}
 
-      <AdminModal
-        isOpen={isAdminOpen}
-        onClose={() => setIsAdminOpen(false)}
-      />
+      {user && user.role === 'admin' && authToken && (
+        <AdminModal
+          isOpen={isAdminOpen}
+          onClose={() => setIsAdminOpen(false)}
+          authToken={authToken}
+        />
+      )}
 
-      <ProvablyFairModal
-        isOpen={isProvablyFairOpen}
-        onClose={() => setIsProvablyFairOpen(false)}
-        selectedRound={selectedRoundForVerify}
-      />
+      {user && (
+        <ProvablyFairModal
+          isOpen={isProvablyFairOpen}
+          onClose={() => setIsProvablyFairOpen(false)}
+          selectedRound={selectedRoundForVerify}
+        />
+      )}
     </div>
   );
 }

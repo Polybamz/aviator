@@ -42,9 +42,9 @@ export const BetPanel: React.FC<BetPanelProps> = ({
   const amountCents = Math.round((parseFloat(amountStr) || 0) * 100);
   const autoCashoutVal = autoCashoutEnabled ? parseFloat(autoCashoutStr) || 2.0 : undefined;
 
-  // Auto-Bet Logic: when current round enters 'betting' phase, auto-place if enabled and not already placed
+  // Auto-Bet Logic: when current round enters 'betting' phase, auto-place if authenticated & enabled
   useEffect(() => {
-    if (!autoBetEnabled || !currentRound || currentRound.status !== 'betting') return;
+    if (!isAuthenticated || !autoBetEnabled || !currentRound || currentRound.status !== 'betting') return;
     if (activeBet || isSubmitting) return;
 
     // Prevent duplicate triggers for the same round
@@ -54,7 +54,7 @@ export const BetPanel: React.FC<BetPanelProps> = ({
       autoBetTriggeredRef.current = currentRound.roundId;
       handlePlaceBet();
     }
-  }, [currentRound?.status, currentRound?.roundId, autoBetEnabled, activeBet, isSubmitting, userBalance, amountCents]);
+  }, [isAuthenticated, currentRound?.status, currentRound?.roundId, autoBetEnabled, activeBet, isSubmitting, userBalance, amountCents]);
 
   const handlePlaceBet = async () => {
     if (!isAuthenticated) {
@@ -154,11 +154,17 @@ export const BetPanel: React.FC<BetPanelProps> = ({
           <label className="flex items-center gap-1 sm:gap-1.5 cursor-pointer select-none">
             <input
               type="checkbox"
-              checked={autoBetEnabled}
-              onChange={(e) => setAutoBetEnabled(e.target.checked)}
+              checked={isAuthenticated && autoBetEnabled}
+              onChange={(e) => {
+                if (!isAuthenticated) {
+                  onRequireAuth();
+                  return;
+                }
+                setAutoBetEnabled(e.target.checked);
+              }}
               className="accent-red-500 w-3.5 h-3.5 rounded cursor-pointer"
             />
-            <span className={`text-[10px] sm:text-xs ${autoBetEnabled ? 'text-red-400 font-bold' : 'text-zinc-400'}`}>
+            <span className={`text-[10px] sm:text-xs ${isAuthenticated && autoBetEnabled ? 'text-red-400 font-bold' : 'text-zinc-400'}`}>
               Auto
             </span>
           </label>
@@ -174,7 +180,8 @@ export const BetPanel: React.FC<BetPanelProps> = ({
             <button
               type="button"
               onClick={() => adjustAmount(-1)}
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-md sm:rounded-lg bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-zinc-100 font-black text-base sm:text-xl flex items-center justify-center transition touch-manipulation cursor-pointer shrink-0"
+              disabled={!isAuthenticated}
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-md sm:rounded-lg bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-zinc-100 font-black text-base sm:text-xl flex items-center justify-center transition touch-manipulation cursor-pointer shrink-0 disabled:opacity-40"
             >
               -
             </button>
@@ -187,14 +194,15 @@ export const BetPanel: React.FC<BetPanelProps> = ({
                 max="500.00"
                 value={amountStr}
                 onChange={(e) => setAmountStr(e.target.value)}
-                disabled={activeBet !== null && activeBet.status === 'placed'}
-                className="w-14 sm:w-20 text-center font-black text-sm sm:text-base text-white bg-transparent outline-none"
+                disabled={!isAuthenticated || (activeBet !== null && activeBet.status === 'placed')}
+                className="w-14 sm:w-20 text-center font-black text-sm sm:text-base text-white bg-transparent outline-none disabled:opacity-50"
               />
             </div>
             <button
               type="button"
               onClick={() => adjustAmount(1)}
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-md sm:rounded-lg bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-zinc-100 font-black text-base sm:text-xl flex items-center justify-center transition touch-manipulation cursor-pointer shrink-0"
+              disabled={!isAuthenticated}
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-md sm:rounded-lg bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-zinc-100 font-black text-base sm:text-xl flex items-center justify-center transition touch-manipulation cursor-pointer shrink-0 disabled:opacity-40"
             >
               +
             </button>
@@ -335,11 +343,17 @@ export const BetPanel: React.FC<BetPanelProps> = ({
         <label className="flex items-center gap-1.5 cursor-pointer select-none">
           <input
             type="checkbox"
-            checked={autoCashoutEnabled}
-            onChange={(e) => setAutoCashoutEnabled(e.target.checked)}
+            checked={isAuthenticated && autoCashoutEnabled}
+            onChange={(e) => {
+              if (!isAuthenticated) {
+                onRequireAuth();
+                return;
+              }
+              setAutoCashoutEnabled(e.target.checked);
+            }}
             className="accent-amber-500 w-3 h-3 sm:w-3.5 sm:h-3.5 rounded cursor-pointer"
           />
-          <span className={`text-[10px] sm:text-xs ${autoCashoutEnabled ? 'text-amber-400 font-bold' : 'text-zinc-400'}`}>
+          <span className={`text-[10px] sm:text-xs ${isAuthenticated && autoCashoutEnabled ? 'text-amber-400 font-bold' : 'text-zinc-400'}`}>
             Auto Cash
           </span>
         </label>
@@ -350,11 +364,11 @@ export const BetPanel: React.FC<BetPanelProps> = ({
             step="0.1"
             min="1.05"
             max="1000"
-            disabled={!autoCashoutEnabled}
+            disabled={!isAuthenticated || !autoCashoutEnabled}
             value={autoCashoutStr}
             onChange={(e) => setAutoCashoutStr(e.target.value)}
             className={`w-12 sm:w-16 px-1 py-0.5 rounded text-center font-bold text-[10px] sm:text-xs outline-none border transition ${
-              autoCashoutEnabled
+              isAuthenticated && autoCashoutEnabled
                 ? 'bg-zinc-900 border-amber-500/60 text-amber-300'
                 : 'bg-zinc-900/50 border-zinc-800 text-zinc-600'
             }`}
