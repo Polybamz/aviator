@@ -71,14 +71,46 @@ interface SessionRecord {
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_SECRET =
+  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const sessions = new Map<string, SessionRecord>();
+const revokedTokens = new Set<string>();
+
+function signSessionToken(uid: string, expiresAt: number): string {
+  const payload = Buffer.from(JSON.stringify({ uid, exp: expiresAt }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySignedSessionToken(token: string): SessionRecord | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sigB64);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed.uid !== 'string' || typeof parsed.exp !== 'number') {
+      return null;
+    }
+    if (parsed.exp < Date.now()) return null;
+    return { uid: parsed.uid, expiresAt: parsed.exp };
+  } catch {
+    return null;
+  }
+}
 
 function createSession(uid: string): string {
-  const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(token, {
-    uid,
-    expiresAt: Date.now() + SESSION_TTL_MS,
-  });
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const token = signSessionToken(uid, expiresAt);
+  sessions.set(token, { uid, expiresAt });
   return token;
 }
 
@@ -95,9 +127,14 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
   }
 
   const token = authHeader.slice('Bearer '.length).trim();
-  const session = sessions.get(token);
+  if (revokedTokens.has(token)) {
+    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    return;
+  }
+
+  const session = sessions.get(token) || verifySignedSessionToken(token);
   if (!session || session.expiresAt < Date.now()) {
-    if (session) sessions.delete(token);
+    if (sessions.has(token)) sessions.delete(token);
     res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
     return;
   }
@@ -193,11 +230,21 @@ function seedInitialDemoPilot() {
   });
 }
 
-// Provably Fair Round Generation
-function createNextRound(bettingOpensAt: number): RoundDoc {
-  const roundId = `rnd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const serverSeed = crypto.randomBytes(32).toString('hex');
-  const nonce = ++roundNonceCounter;
+// Provably Fair Round Generation (Deterministic Epoch-Synced for Serverless & Node)
+const ROUND_SEED_SECRET =
+  process.env.ROUND_MASTER_SECRET ||
+  process.env.SESSION_SECRET ||
+  process.env.VERCEL_DEPLOYMENT_ID ||
+  crypto.randomBytes(32).toString('hex');
+
+function createNextRound(bettingOpensAt: number, deterministicNonce?: number): RoundDoc {
+  const nonce = deterministicNonce ?? ++roundNonceCounter;
+  if (nonce > roundNonceCounter) roundNonceCounter = nonce;
+  const roundId = `rnd_${bettingOpensAt}_${nonce}`;
+  const serverSeed = crypto
+    .createHmac('sha256', ROUND_SEED_SECRET)
+    .update(`seed:${bettingOpensAt}:${nonce}`)
+    .digest('hex');
 
   // SHA-256 of server seed (Public before crash)
   const seedHash = crypto.createHash('sha256').update(serverSeed).digest('hex');
@@ -231,7 +278,7 @@ function createNextRound(bettingOpensAt: number): RoundDoc {
     totalBets: 0,
     totalWagered: 0,
     totalPayout: 0,
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(bettingOpensAt).toISOString(),
   };
 
   rounds.set(roundId, round);
@@ -246,14 +293,19 @@ const BOT_NAMES = [
 ];
 
 function seedBotBets(roundId: string) {
-  const botCount = 5 + Math.floor(Math.random() * 8);
+  const seedBuf = crypto.createHash('sha256').update(`bots:${roundId}`).digest();
+  const botCount = 5 + (seedBuf[0] % 7);
+  const stakes = [100, 250, 500, 1000, 2500, 5000, 10000];
   for (let i = 0; i < botCount; i++) {
-    const name = BOT_NAMES[Math.floor(Math.random() * BOT_NAMES.length)];
-    const maskedName = `${name.slice(0, 3)}***${Math.floor(10 + Math.random() * 90)}`;
-    const betId = `bot_${crypto.randomUUID()}`;
-    const amountCents = [100, 250, 500, 1000, 2500, 5000, 10000][Math.floor(Math.random() * 7)];
-    const autoCashout = Math.random() > 0.3
-      ? Math.floor((1.2 + Math.random() * 4.5) * 10) / 10
+    const b1 = seedBuf[(i * 3 + 1) % seedBuf.length];
+    const b2 = seedBuf[(i * 3 + 2) % seedBuf.length];
+    const b3 = seedBuf[(i * 3 + 3) % seedBuf.length];
+    const name = BOT_NAMES[b1 % BOT_NAMES.length];
+    const maskedName = `${name.slice(0, 3)}***${10 + (b2 % 90)}`;
+    const betId = `bot_${roundId}_${i}`;
+    const amountCents = stakes[b2 % stakes.length];
+    const autoCashout = b3 % 10 >= 3
+      ? Math.floor((1.2 + ((b3 % 45) / 10)) * 10) / 10
       : undefined;
 
     bets.set(betId, {
@@ -271,18 +323,26 @@ function seedBotBets(roundId: string) {
   }
 }
 
-// Ensure round queue is kept full
+// Ensure round queue is kept full (and catches up immediately after serverless cold starts)
 function syncRounds() {
   const now = Date.now();
 
-  // Find or create rounds
-  const sortedRounds = Array.from(rounds.values()).sort((a, b) => a.bettingOpensAt - b.bettingOpensAt);
-
-  // If no rounds exist, bootstrap first round
-  if (sortedRounds.length === 0) {
-    const first = createNextRound(now);
-    seedBotBets(first.roundId);
-    currentRoundId = first.roundId;
+  // If no rounds exist (e.g. cold boot), backfill from a fixed 6-hour epoch boundary
+  // so all serverless instances generate the exact same schedule and recent history.
+  if (rounds.size === 0) {
+    const WINDOW_MS = 6 * 60 * 60 * 1000;
+    const anchor = Math.floor(now / WINDOW_MS) * WINDOW_MS;
+    let cursor = anchor;
+    let seq = Math.floor(anchor / 10000);
+    while (cursor <= now) {
+      const r = createNextRound(cursor, ++seq);
+      // Only seed bot bets for recent / active rounds to keep memory lean
+      if (r.crashTime + GAME_CONFIG.COOLDOWN_MS > now - 120000) {
+        seedBotBets(r.roundId);
+      }
+      cursor = r.crashTime + GAME_CONFIG.COOLDOWN_MS;
+      currentRoundId = r.roundId;
+    }
   }
 
   // Update states of existing rounds
@@ -354,10 +414,37 @@ function syncRounds() {
           round.revealedSeed = secret.serverSeed;
         }
 
-        // Settle all remaining placed bets as lost
+        // Settle all remaining placed bets as lost (check if auto-cashout occurred before crash)
         for (const bet of bets.values()) {
           if (bet.roundId === round.roundId && bet.status === 'placed') {
-            bet.status = 'lost';
+            if (secret && bet.autoCashout && bet.autoCashout <= secret.crashPoint) {
+              const payout = Math.floor(bet.amount * bet.autoCashout);
+              bet.status = 'cashed_out';
+              bet.cashedOutMultiplier = bet.autoCashout;
+              bet.payoutAmount = payout;
+              bet.cashedOutAt = round.startTime + Math.round(getFlightDurationSeconds(bet.autoCashout, GAME_CONFIG.GROWTH_RATE) * 1000);
+              if (!bet.userId.startsWith('bot_')) {
+                const u = users.get(bet.userId);
+                if (u) {
+                  if (bet.isDemo) u.demoBalance += payout;
+                  else u.balance += payout;
+                  u.updatedAt = new Date().toISOString();
+                  round.totalPayout += payout;
+                  ledger.push({
+                    id: `led_${crypto.randomUUID()}`,
+                    userId: u.uid,
+                    type: 'payout',
+                    amount: payout,
+                    balanceAfter: bet.isDemo ? u.demoBalance : u.balance,
+                    refId: bet.betId,
+                    isDemo: bet.isDemo,
+                    createdAt: new Date().toISOString(),
+                  });
+                }
+              }
+            } else {
+              bet.status = 'lost';
+            }
           }
         }
       }
@@ -381,14 +468,16 @@ function syncRounds() {
   }
 }
 
-// Background sync loop (100ms ticks for auto-cashout accuracy)
-setInterval(() => {
-  try {
-    syncRounds();
-  } catch (err) {
-    console.error('Error in syncRounds tick:', err);
-  }
-}, 100);
+// Background sync loop for persistent Node runtime (skipped in Vercel serverless)
+if (!process.env.VERCEL) {
+  setInterval(() => {
+    try {
+      syncRounds();
+    } catch (err) {
+      console.error('Error in syncRounds tick:', err);
+    }
+  }, 100);
+}
 
 // Initialize system
 syncRounds();
@@ -467,6 +556,7 @@ app.get('/api/rounds/history', (_req: Request, res: Response) => {
 
 // Live Bets for the Current Round
 app.get('/api/bets/round/:roundId', (req: Request, res: Response) => {
+  syncRounds();
   const { roundId } = req.params;
   const roundBets = Array.from(bets.values())
     .filter(b => b.roundId === roundId)
@@ -999,6 +1089,7 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice('Bearer '.length).trim();
     sessions.delete(token);
+    revokedTokens.add(token);
   }
   res.json({ success: true });
 });
@@ -1179,7 +1270,7 @@ app.post('/api/payments/withdraw', requireAuth, (req: AuthenticatedRequest, res:
   });
 });
 
-// Start dev or production server
+// Start dev or production server when running outside Vercel serverless
 async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
   const distPath = path.resolve(__dirname, 'dist');
@@ -1206,4 +1297,9 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export { app };
+export default app;
