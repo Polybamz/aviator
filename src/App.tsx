@@ -848,6 +848,12 @@ export default function App() {
           isOpen={isAdminOpen}
           onClose={() => setIsAdminOpen(false)}
           authToken={authToken}
+          onRoundsUpdated={() => {
+            void fetchGameState();
+          }}
+          onUserRefresh={() => {
+            void fetchUserProfile();
+          }}
         />
       )}
 

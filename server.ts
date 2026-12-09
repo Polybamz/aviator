@@ -12,6 +12,8 @@ import {
   getMultiplierAtTime,
 } from './src/lib/provably-fair.ts';
 import type {
+  AdminCrashControl,
+  AdminPaymentLimits,
   BetDoc,
   LedgerEntryDoc,
   RoundDoc,
@@ -116,6 +118,22 @@ function resolveKvConfig(): { url: string; token: string; source: string } {
 const { url: KV_REST_URL, token: KV_REST_TOKEN, source: KV_SOURCE } = resolveKvConfig();
 const HAS_KV = Boolean(KV_REST_URL && KV_REST_TOKEN);
 const ENV_SESSION_SECRET = cleanEnvVal(process.env.SESSION_SECRET);
+const ENV_ADMIN_EMAIL = cleanEnvVal(process.env.ADMIN_EMAIL).toLowerCase();
+const ENV_ADMIN_PASSWORD = cleanEnvVal(process.env.ADMIN_PASSWORD);
+const ENV_ADMIN_EMAILS = cleanEnvVal(process.env.ADMIN_EMAILS)
+  .split(',')
+  .map(s => s.trim().toLowerCase())
+  .filter(Boolean);
+const ADMIN_EMAIL_SET = new Set<string>([
+  ...ENV_ADMIN_EMAILS,
+  ...(ENV_ADMIN_EMAIL ? [ENV_ADMIN_EMAIL] : []),
+]);
+
+function isAdminEmail(email?: string): boolean {
+  if (!email) return false;
+  return ADMIN_EMAIL_SET.has(email.toLowerCase().trim());
+}
+
 let kvPingCache: { checkedAt: number; ok: boolean; writable: boolean; error: string | null } | null = null;
 let lastKvError: string | null = null;
 
@@ -256,6 +274,17 @@ let cachedSessionSecret =
   ENV_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 let sessionSecretSyncedFromKv = Boolean(ENV_SESSION_SECRET) || !HAS_KV;
 
+interface PersistedRoundOverride {
+  round: RoundDoc;
+  secret: RoundSecretDoc;
+}
+
+interface PersistedRoundsState {
+  updatedAt: number;
+  crashControl: AdminCrashControl;
+  activeAndUpcoming: PersistedRoundOverride[];
+}
+
 interface LocalStoreSnapshot {
   sessionSecret?: string;
   users?: UserProfile[];
@@ -263,6 +292,9 @@ interface LocalStoreSnapshot {
   ledger?: LedgerEntryDoc[];
   bets?: BetDoc[];
   revokedTokens?: string[];
+  crashControl?: AdminCrashControl;
+  manualRoundOverrides?: PersistedRoundOverride[];
+  paymentLimits?: AdminPaymentLimits;
 }
 
 function parseCookies(cookieHeader?: string): Record<string, string> {
@@ -437,6 +469,142 @@ const idempotencyKeys = new Set<string>();
 const userLastBetTime = new Map<string, number>();
 const userLastTopupTime = new Map<string, number>();
 
+let crashControl: AdminCrashControl = {
+  mode: 'auto',
+  pinnedCrashPoint: null,
+  queuedCrashPoints: [],
+  updatedAt: new Date(0).toISOString(),
+};
+let paymentLimits: AdminPaymentLimits = {
+  dailyDepositLimitCents: 100000, // $1,000.00 default
+  dailyWithdrawLimitCents: 50000, // $500.00 default
+  updatedAt: new Date(0).toISOString(),
+};
+let lastKvPaymentLimitsSyncAt = 0;
+let localRoundsStateUpdatedAt = 0;
+let lastKvRoundsSyncAt = 0;
+
+function resolveUserWithEffectiveLimits(user: UserProfile): UserProfile {
+  const dailyDepositLimit = user.hasCustomPaymentLimits
+    ? user.dailyDepositLimit ?? paymentLimits.dailyDepositLimitCents
+    : paymentLimits.dailyDepositLimitCents;
+  const dailyWithdrawLimit = user.hasCustomPaymentLimits
+    ? user.dailyWithdrawLimit ?? paymentLimits.dailyWithdrawLimitCents
+    : paymentLimits.dailyWithdrawLimitCents;
+  return {
+    ...user,
+    dailyDepositLimit,
+    dailyWithdrawLimit,
+    hasCustomPaymentLimits: Boolean(user.hasCustomPaymentLimits),
+  };
+}
+
+async function persistPaymentLimits(): Promise<void> {
+  if (HAS_KV) {
+    await kvSetJson('aviator:admin:payment_limits', paymentLimits);
+  } else {
+    persistLocalStore();
+  }
+}
+
+async function syncPaymentLimitsWithKv(forceFresh = false): Promise<void> {
+  if (!HAS_KV) return;
+  const now = Date.now();
+  if (!forceFresh && now - lastKvPaymentLimitsSyncAt < 500) return;
+  lastKvPaymentLimitsSyncAt = now;
+  try {
+    const remote = await kvGetJson<AdminPaymentLimits>('aviator:admin:payment_limits');
+    if (
+      remote &&
+      typeof remote.dailyDepositLimitCents === 'number' &&
+      typeof remote.dailyWithdrawLimitCents === 'number'
+    ) {
+      paymentLimits = remote;
+    }
+  } catch {
+    // Fallback to in-memory limits
+  }
+}
+
+async function getTodayTransferTotals(
+  uid: string
+): Promise<{ depositedTodayCents: number; withdrawnTodayCents: number }> {
+  const now = new Date();
+  const todayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const byId = new Map<string, LedgerEntryDoc>();
+
+  for (const entry of ledger) {
+    if (entry.userId === uid) byId.set(entry.id, entry);
+  }
+  if (HAS_KV) {
+    const kvEntries = (await kvGetJson<LedgerEntryDoc[]>(`aviator:ledger:${uid}`)) || [];
+    for (const entry of kvEntries) {
+      if (entry?.id && !byId.has(entry.id)) {
+        byId.set(entry.id, entry);
+      }
+    }
+  }
+
+  let depositedTodayCents = 0;
+  let withdrawnTodayCents = 0;
+  for (const entry of byId.values()) {
+    if (entry.isDemo) continue;
+    const createdMs = new Date(entry.createdAt).getTime();
+    if (!Number.isFinite(createdMs) || createdMs < todayStartMs) continue;
+    if (entry.type === 'deposit') {
+      depositedTodayCents += Math.abs(entry.amount);
+    } else if (entry.type === 'withdrawal') {
+      withdrawnTodayCents += Math.abs(entry.amount);
+    }
+  }
+  return { depositedTodayCents, withdrawnTodayCents };
+}
+
+function collectPersistableRounds(): PersistedRoundOverride[] {
+  const now = Date.now();
+  return Array.from(rounds.values())
+    .filter(r => {
+      const secret = roundSecrets.get(r.roundId);
+      const isRecentOrActive = r.crashTime + GAME_CONFIG.COOLDOWN_MS > now - 30000;
+      return Boolean(secret && (isRecentOrActive || secret.isManualOverride));
+    })
+    .sort((a, b) => a.bettingOpensAt - b.bettingOpensAt)
+    .slice(-12)
+    .map(r => ({
+      round: { ...r },
+      secret: { ...roundSecrets.get(r.roundId)! },
+    }));
+}
+
+function applyPersistedRounds(items: PersistedRoundOverride[]): void {
+  const incomingTimes = items.map(i => i.round.bettingOpensAt);
+  const minIncomingOpen = incomingTimes.length > 0 ? Math.min(...incomingTimes) : Infinity;
+
+  // Remove any future scheduled rounds at or after incoming schedule window to prevent stale duplicates
+  if (Number.isFinite(minIncomingOpen)) {
+    const incomingIds = new Set(items.map(i => i.round.roundId));
+    for (const existing of Array.from(rounds.values())) {
+      if (
+        existing.status === 'scheduled' &&
+        existing.bettingOpensAt >= minIncomingOpen &&
+        !incomingIds.has(existing.roundId)
+      ) {
+        rounds.delete(existing.roundId);
+        roundSecrets.delete(existing.roundId);
+      }
+    }
+  }
+
+  for (const item of items) {
+    if (!item?.round?.roundId || !item?.secret?.roundId) continue;
+    rounds.set(item.round.roundId, { ...item.round });
+    roundSecrets.set(item.secret.roundId, { ...item.secret });
+    if (item.round.nonce > roundNonceCounter) {
+      roundNonceCounter = item.round.nonce;
+    }
+  }
+}
+
 function persistLocalStore(): void {
   if (!USE_LOCAL_DISK) return;
   try {
@@ -446,6 +614,7 @@ function persistLocalStore(): void {
     const humanBets = Array.from(bets.values())
       .filter(b => !b.userId.startsWith('bot_'))
       .slice(-500);
+    const manualOverrides = collectPersistableRounds().filter(item => item.secret.isManualOverride);
     const snapshot: LocalStoreSnapshot = {
       sessionSecret: cachedSessionSecret,
       users: Array.from(users.values()),
@@ -457,6 +626,9 @@ function persistLocalStore(): void {
       ledger: ledger.slice(-500),
       bets: humanBets,
       revokedTokens: Array.from(revokedTokens).slice(-200),
+      crashControl,
+      manualRoundOverrides: manualOverrides,
+      paymentLimits,
     };
     fs.writeFileSync(LOCAL_STORE_PATH, JSON.stringify(snapshot), 'utf8');
   } catch {
@@ -475,7 +647,12 @@ function hydrateLocalStore(): void {
     }
     if (Array.isArray(parsed.users)) {
       for (const u of parsed.users) {
-        if (u?.uid) users.set(u.uid, u);
+        if (u?.uid) {
+          if (isAdminEmail(u.email) && u.role !== 'admin') {
+            u.role = 'admin';
+          }
+          users.set(u.uid, u);
+        }
       }
     }
     if (Array.isArray(parsed.credentials)) {
@@ -500,6 +677,35 @@ function hydrateLocalStore(): void {
         revokedTokens.add(t);
       }
     }
+    if (parsed.crashControl && (parsed.crashControl.mode === 'auto' || parsed.crashControl.mode === 'manual')) {
+      crashControl = {
+        mode: parsed.crashControl.mode,
+        pinnedCrashPoint:
+          typeof parsed.crashControl.pinnedCrashPoint === 'number'
+            ? parsed.crashControl.pinnedCrashPoint
+            : null,
+        queuedCrashPoints: Array.isArray(parsed.crashControl.queuedCrashPoints)
+          ? parsed.crashControl.queuedCrashPoints.filter(n => typeof n === 'number' && n >= 1)
+          : [],
+        updatedBy: parsed.crashControl.updatedBy,
+        updatedAt: parsed.crashControl.updatedAt || new Date().toISOString(),
+      };
+    }
+    if (Array.isArray(parsed.manualRoundOverrides) && parsed.manualRoundOverrides.length > 0) {
+      applyPersistedRounds(parsed.manualRoundOverrides);
+    }
+    if (
+      parsed.paymentLimits &&
+      typeof parsed.paymentLimits.dailyDepositLimitCents === 'number' &&
+      typeof parsed.paymentLimits.dailyWithdrawLimitCents === 'number'
+    ) {
+      paymentLimits = {
+        dailyDepositLimitCents: Math.max(0, Math.round(parsed.paymentLimits.dailyDepositLimitCents)),
+        dailyWithdrawLimitCents: Math.max(0, Math.round(parsed.paymentLimits.dailyWithdrawLimitCents)),
+        updatedBy: parsed.paymentLimits.updatedBy,
+        updatedAt: parsed.paymentLimits.updatedAt || new Date().toISOString(),
+      };
+    }
   } catch {
     // Ignore corrupted local snapshot
   }
@@ -513,6 +719,11 @@ async function loadUserById(uid: string): Promise<UserProfile | null> {
       remote = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
     }
     if (remote) {
+      if (isAdminEmail(remote.email) && remote.role !== 'admin') {
+        remote.role = 'admin';
+        remote.updatedAt = new Date().toISOString();
+        void kvSetJson(`aviator:user:${uid}`, remote);
+      }
       users.set(uid, remote);
       return remote;
     }
@@ -524,8 +735,22 @@ async function loadUserById(uid: string): Promise<UserProfile | null> {
         return seeded;
       }
     }
+    if (uid === DEFAULT_ENV_ADMIN_USER_ID && ENV_ADMIN_EMAIL && ENV_ADMIN_PASSWORD) {
+      await ensureEnvAdminSeededInKv();
+      const seededAdmin = await kvGetJson<UserProfile>(`aviator:user:${uid}`);
+      if (seededAdmin) {
+        users.set(uid, seededAdmin);
+        return seededAdmin;
+      }
+    }
   }
-  return users.get(uid) || null;
+  const local = users.get(uid) || null;
+  if (local && isAdminEmail(local.email) && local.role !== 'admin') {
+    local.role = 'admin';
+    local.updatedAt = new Date().toISOString();
+    persistLocalStore();
+  }
+  return local;
 }
 
 function normalizePhoneDigits(phone: string): string {
@@ -560,9 +785,30 @@ async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise
         await kvCmd('SET', `aviator:phone_digits:${digits}`, user.uid);
       }
     }
+    const idxList = (await kvGetJson<string[]>('aviator:users:index')) || [];
+    if (!idxList.includes(user.uid)) {
+      idxList.push(user.uid);
+      await kvSetJson('aviator:users:index', idxList.slice(-500));
+    }
   } else {
     persistLocalStore();
   }
+}
+
+async function loadAllKnownUsers(): Promise<UserProfile[]> {
+  if (HAS_KV) {
+    const idxList = (await kvGetJson<string[]>('aviator:users:index')) || [];
+    const uidSet = new Set<string>([...idxList, ...Array.from(users.keys()), DEFAULT_DEMO_USER_ID]);
+    if (ENV_ADMIN_EMAIL) uidSet.add(DEFAULT_ENV_ADMIN_USER_ID);
+    await Promise.all(
+      Array.from(uidSet).map(async uid => {
+        if (!users.has(uid)) {
+          await loadUserById(uid);
+        }
+      })
+    );
+  }
+  return Array.from(users.values()).map(resolveUserWithEffectiveLimits);
 }
 
 async function findUserByIdentifier(identifier: string): Promise<{ user: UserProfile; passwordHash: string } | null> {
@@ -574,6 +820,9 @@ async function findUserByIdentifier(identifier: string): Promise<{ user: UserPro
   if (HAS_KV) {
     if (normalized === 'pilot@aviator.casino' || trimmed === '+233241234567' || digits === '233241234567') {
       await ensureDemoPilotSeededInKv();
+    }
+    if (ENV_ADMIN_EMAIL && ENV_ADMIN_PASSWORD && normalized === ENV_ADMIN_EMAIL) {
+      await ensureEnvAdminSeededInKv();
     }
 
     // Lookup by email in KV first so multi-server balances stay current
@@ -801,7 +1050,8 @@ function buildDefaultDemoPilot(): { user: UserProfile; passwordHash: string; led
     kycStatus: 'verified',
     role: 'user',
     selfExcludedUntil: null,
-    dailyDepositLimit: 100000,
+    dailyDepositLimit: paymentLimits.dailyDepositLimitCents,
+    dailyWithdrawLimit: paymentLimits.dailyWithdrawLimitCents,
     dailyLossLimit: 50000,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -872,6 +1122,102 @@ function seedInitialDemoPilot() {
   persistLocalStore();
 }
 
+const DEFAULT_ENV_ADMIN_USER_ID = 'admin_operator_01';
+
+function buildEnvAdminAccount(): { user: UserProfile; passwordHash: string } {
+  const nowIso = new Date().toISOString();
+  const user: UserProfile = {
+    uid: DEFAULT_ENV_ADMIN_USER_ID,
+    email: ENV_ADMIN_EMAIL,
+    displayName: 'Flight Operator',
+    country: 'GH',
+    currency: 'USD',
+    balance: 5000,
+    demoBalance: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
+    isRealMoney: false,
+    isVerified: true,
+    ageVerified: true,
+    dateOfBirth: '1990-01-01',
+    kycStatus: 'verified',
+    role: 'admin',
+    selfExcludedUntil: null,
+    dailyDepositLimit: paymentLimits.dailyDepositLimitCents,
+    dailyWithdrawLimit: paymentLimits.dailyWithdrawLimitCents,
+    dailyLossLimit: 50000,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  return { user, passwordHash: hashPassword(ENV_ADMIN_PASSWORD) };
+}
+
+async function ensureEnvAdminSeededInKv(): Promise<void> {
+  if (!HAS_KV || !ENV_ADMIN_EMAIL || !ENV_ADMIN_PASSWORD) return;
+  const existingCred = await kvGetJson<{ uid: string; passwordHash: string }>(
+    `aviator:cred:${ENV_ADMIN_EMAIL}`
+  );
+  if (existingCred?.uid) {
+    const existingUser = await kvGetJson<UserProfile>(`aviator:user:${existingCred.uid}`);
+    if (existingUser) {
+      let changed = false;
+      if (existingUser.role !== 'admin') {
+        existingUser.role = 'admin';
+        changed = true;
+      }
+      if (!verifyPassword(ENV_ADMIN_PASSWORD, existingCred.passwordHash)) {
+        const nextHash = hashPassword(ENV_ADMIN_PASSWORD);
+        await kvSetJson(`aviator:cred:${ENV_ADMIN_EMAIL}`, {
+          uid: existingUser.uid,
+          passwordHash: nextHash,
+        });
+      }
+      if (changed) {
+        existingUser.updatedAt = new Date().toISOString();
+        await kvSetJson(`aviator:user:${existingUser.uid}`, existingUser);
+      }
+      return;
+    }
+  }
+
+  const { user, passwordHash } = buildEnvAdminAccount();
+  await kvCmd('SET', `aviator:user:${user.uid}`, JSON.stringify(user), 'NX');
+  await kvCmd(
+    'SET',
+    `aviator:cred:${ENV_ADMIN_EMAIL}`,
+    JSON.stringify({ uid: user.uid, passwordHash }),
+    'NX'
+  );
+}
+
+function seedEnvAdminLocal(): void {
+  if (HAS_KV || !ENV_ADMIN_EMAIL || !ENV_ADMIN_PASSWORD) return;
+  const existingCred = userCredentials.get(ENV_ADMIN_EMAIL);
+  if (existingCred?.uid && users.has(existingCred.uid)) {
+    const u = users.get(existingCred.uid)!;
+    let changed = false;
+    if (u.role !== 'admin') {
+      u.role = 'admin';
+      changed = true;
+    }
+    if (!verifyPassword(ENV_ADMIN_PASSWORD, existingCred.passwordHash)) {
+      userCredentials.set(ENV_ADMIN_EMAIL, {
+        uid: u.uid,
+        passwordHash: hashPassword(ENV_ADMIN_PASSWORD),
+      });
+      changed = true;
+    }
+    if (changed) {
+      u.updatedAt = new Date().toISOString();
+      persistLocalStore();
+    }
+    return;
+  }
+
+  const { user, passwordHash } = buildEnvAdminAccount();
+  users.set(user.uid, user);
+  userCredentials.set(ENV_ADMIN_EMAIL, { uid: user.uid, passwordHash });
+  persistLocalStore();
+}
+
 // Provably Fair Round Generation (Deterministic Epoch-Synced for Serverless & Node)
 const ROUND_SEED_SECRET =
   process.env.ROUND_MASTER_SECRET ||
@@ -879,7 +1225,182 @@ const ROUND_SEED_SECRET =
   process.env.VERCEL_DEPLOYMENT_ID ||
   crypto.randomBytes(32).toString('hex');
 
-function createNextRound(bettingOpensAt: number, deterministicNonce?: number): RoundDoc {
+function computeAutoCrashPoint(serverSeed: string, nonce: number): number {
+  const hmac = crypto.createHmac('sha256', serverSeed).update(nonce.toString()).digest('hex');
+  return deriveCrashPointFromHash(hmac, GAME_CONFIG.DEFAULT_HOUSE_EDGE);
+}
+
+function normalizeCrashPointInput(val: number): number {
+  const clamped = Math.min(1000, Math.max(1, val));
+  return Math.round(clamped * 100) / 100;
+}
+
+async function persistCrashAndRoundsState(): Promise<void> {
+  localRoundsStateUpdatedAt = Date.now();
+  if (HAS_KV) {
+    const state: PersistedRoundsState = {
+      updatedAt: localRoundsStateUpdatedAt,
+      crashControl,
+      activeAndUpcoming: collectPersistableRounds(),
+    };
+    await Promise.all([
+      kvSetJson('aviator:admin:crash_control', crashControl),
+      kvSetJson('aviator:rounds:state', state, 3600),
+    ]);
+  } else {
+    persistLocalStore();
+  }
+}
+
+async function syncRoundsStateWithKv(forceFresh = false): Promise<void> {
+  if (!HAS_KV) return;
+  const now = Date.now();
+  if (!forceFresh && now - lastKvRoundsSyncAt < 250) return;
+  lastKvRoundsSyncAt = now;
+
+  try {
+    const remoteState = await kvGetJson<PersistedRoundsState>('aviator:rounds:state');
+    if (remoteState && typeof remoteState.updatedAt === 'number' && remoteState.updatedAt > localRoundsStateUpdatedAt) {
+      localRoundsStateUpdatedAt = remoteState.updatedAt;
+      if (remoteState.crashControl) {
+        crashControl = remoteState.crashControl;
+      }
+      if (Array.isArray(remoteState.activeAndUpcoming) && remoteState.activeAndUpcoming.length > 0) {
+        applyPersistedRounds(remoteState.activeAndUpcoming);
+      }
+      return;
+    }
+
+    if (!remoteState) {
+      const remoteControl = await kvGetJson<AdminCrashControl>('aviator:admin:crash_control');
+      if (remoteControl) {
+        crashControl = remoteControl;
+      }
+    }
+  } catch {
+    // Non-fatal fallback to local state
+  }
+}
+
+function realignScheduledRoundsFrom(anchorRound: RoundDoc): void {
+  const sorted = Array.from(rounds.values()).sort((a, b) => a.bettingOpensAt - b.bettingOpensAt);
+  const anchorIdx = sorted.findIndex(r => r.roundId === anchorRound.roundId);
+  if (anchorIdx < 0) return;
+
+  let cursor = anchorRound.crashTime + GAME_CONFIG.COOLDOWN_MS;
+  const now = Date.now();
+  if (cursor < now && anchorRound.status === 'crashed') {
+    cursor = Math.max(cursor, anchorRound.crashTime + GAME_CONFIG.COOLDOWN_MS);
+  }
+
+  for (let i = anchorIdx + 1; i < sorted.length; i++) {
+    const nextR = sorted[i];
+    if (nextR.status !== 'scheduled') {
+      cursor = Math.max(cursor, nextR.crashTime + GAME_CONFIG.COOLDOWN_MS);
+      continue;
+    }
+    const secret = roundSecrets.get(nextR.roundId);
+    const cp = secret ? secret.crashPoint : 2.0;
+    const flightDurationMs = Math.round(getFlightDurationSeconds(cp, GAME_CONFIG.GROWTH_RATE) * 1000);
+    nextR.bettingOpensAt = cursor;
+    nextR.bettingClosesAt = cursor + GAME_CONFIG.BETTING_DURATION_MS;
+    nextR.startTime = nextR.bettingClosesAt;
+    nextR.crashTime = nextR.startTime + flightDurationMs;
+    nextR.createdAt = new Date(cursor).toISOString();
+    cursor = nextR.crashTime + GAME_CONFIG.COOLDOWN_MS;
+  }
+}
+
+function applyManualCrashPointToRound(
+  roundId: string,
+  requestedCrashPoint: number,
+  adminEmail?: string
+): { round: RoundDoc; secret: RoundSecretDoc } {
+  const round = rounds.get(roundId);
+  const secret = roundSecrets.get(roundId);
+  if (!round || !secret) {
+    throw new Error('Target round not found.');
+  }
+  if (round.status === 'crashed') {
+    throw new Error('This round has already crashed and cannot be edited.');
+  }
+
+  const targetCrashPoint = normalizeCrashPointInput(requestedCrashPoint);
+  const now = Date.now();
+
+  if (round.status === 'flying') {
+    const elapsedSec = Math.max(0, (now - round.startTime) / 1000);
+    const currentMultiplier = getMultiplierAtTime(elapsedSec, GAME_CONFIG.GROWTH_RATE);
+    if (targetCrashPoint <= currentMultiplier) {
+      throw new Error(
+        `Plane is already at ${currentMultiplier.toFixed(2)}x. Pick a higher multiplier or click Crash Now.`
+      );
+    }
+  }
+
+  secret.crashPoint = targetCrashPoint;
+  secret.isManualOverride = true;
+  const flightDurationMs = Math.round(
+    getFlightDurationSeconds(targetCrashPoint, GAME_CONFIG.GROWTH_RATE) * 1000
+  );
+  round.crashTime = round.startTime + flightDurationMs;
+  realignScheduledRoundsFrom(round);
+
+  crashControl = {
+    ...crashControl,
+    updatedBy: adminEmail || crashControl.updatedBy,
+    updatedAt: new Date().toISOString(),
+  };
+
+  return { round, secret };
+}
+
+function revertRoundToAuto(roundId: string, adminEmail?: string): { round: RoundDoc; secret: RoundSecretDoc } {
+  const round = rounds.get(roundId);
+  const secret = roundSecrets.get(roundId);
+  if (!round || !secret) {
+    throw new Error('Target round not found.');
+  }
+  if (round.status === 'crashed') {
+    throw new Error('This round has already crashed.');
+  }
+
+  const autoCrashPoint = computeAutoCrashPoint(secret.serverSeed, secret.nonce);
+  const now = Date.now();
+  if (round.status === 'flying') {
+    const elapsedSec = Math.max(0, (now - round.startTime) / 1000);
+    const currentMultiplier = getMultiplierAtTime(elapsedSec, GAME_CONFIG.GROWTH_RATE);
+    if (autoCrashPoint <= currentMultiplier) {
+      // If provably fair crash already passed, crash on next minimal tick cleanly
+      secret.crashPoint = Math.round((currentMultiplier + 0.01) * 100) / 100;
+    } else {
+      secret.crashPoint = autoCrashPoint;
+    }
+  } else {
+    secret.crashPoint = autoCrashPoint;
+  }
+
+  secret.isManualOverride = false;
+  const flightDurationMs = Math.round(
+    getFlightDurationSeconds(secret.crashPoint, GAME_CONFIG.GROWTH_RATE) * 1000
+  );
+  round.crashTime = round.startTime + flightDurationMs;
+  realignScheduledRoundsFrom(round);
+
+  crashControl = {
+    ...crashControl,
+    updatedBy: adminEmail || crashControl.updatedBy,
+    updatedAt: new Date().toISOString(),
+  };
+
+  return { round, secret };
+}
+
+function createNextRound(
+  bettingOpensAt: number,
+  deterministicNonce?: number,
+  applyAdminControl = false
+): RoundDoc {
   const nonce = deterministicNonce ?? ++roundNonceCounter;
   if (nonce > roundNonceCounter) roundNonceCounter = nonce;
   const roundId = `rnd_${bettingOpensAt}_${nonce}`;
@@ -891,9 +1412,24 @@ function createNextRound(bettingOpensAt: number, deterministicNonce?: number): R
   // SHA-256 of server seed (Public before crash)
   const seedHash = crypto.createHash('sha256').update(serverSeed).digest('hex');
 
-  // HMAC-SHA256(serverSeed, nonce)
-  const hmac = crypto.createHmac('sha256', serverSeed).update(nonce.toString()).digest('hex');
-  const crashPoint = deriveCrashPointFromHash(hmac, GAME_CONFIG.DEFAULT_HOUSE_EDGE);
+  let crashPoint = computeAutoCrashPoint(serverSeed, nonce);
+  let isManualOverride = false;
+
+  if (applyAdminControl && crashControl.mode === 'manual') {
+    if (crashControl.queuedCrashPoints.length > 0) {
+      const nextQueued = crashControl.queuedCrashPoints.shift()!;
+      crashPoint = normalizeCrashPointInput(nextQueued);
+      isManualOverride = true;
+      if (crashControl.queuedCrashPoints.length === 0 && crashControl.pinnedCrashPoint === null) {
+        crashControl.mode = 'auto';
+      }
+      crashControl.updatedAt = new Date().toISOString();
+    } else if (crashControl.pinnedCrashPoint !== null) {
+      crashPoint = normalizeCrashPointInput(crashControl.pinnedCrashPoint);
+      isManualOverride = true;
+    }
+  }
+
   const flightDurationSeconds = getFlightDurationSeconds(crashPoint, GAME_CONFIG.GROWTH_RATE);
 
   const bettingClosesAt = bettingOpensAt + GAME_CONFIG.BETTING_DURATION_MS;
@@ -906,6 +1442,7 @@ function createNextRound(bettingOpensAt: number, deterministicNonce?: number): R
     serverSeed,
     crashPoint,
     nonce,
+    ...(isManualOverride ? { isManualOverride: true } : {}),
   });
 
   const round: RoundDoc = {
@@ -1115,11 +1652,20 @@ function syncRounds() {
     ? activeAndFuture[activeAndFuture.length - 1].crashTime + GAME_CONFIG.COOLDOWN_MS
     : now;
 
+  let createdWithManualControl = false;
   while (activeAndFuture.length < 3) {
-    const nextRound = createNextRound(lastEndTime);
+    const hadQueued = crashControl.queuedCrashPoints.length > 0;
+    const nextRound = createNextRound(lastEndTime, undefined, true);
+    if (hadQueued || crashControl.pinnedCrashPoint !== null) {
+      createdWithManualControl = true;
+    }
     seedBotBets(nextRound.roundId);
     activeAndFuture.push(nextRound);
     lastEndTime = nextRound.crashTime + GAME_CONFIG.COOLDOWN_MS;
+  }
+
+  if (createdWithManualControl) {
+    void persistCrashAndRoundsState();
   }
 }
 
@@ -1138,6 +1684,7 @@ if (!process.env.VERCEL) {
 hydrateLocalStore();
 syncRounds();
 seedInitialDemoPilot();
+seedEnvAdminLocal();
 
 /* ----------------------------------------------------
    API ROUTES
@@ -1153,7 +1700,8 @@ app.get('/api/time', (_req: Request, res: Response) => {
 });
 
 // Current active and queued rounds (sanitized - secrets hidden!)
-app.get('/api/rounds/current', (_req: Request, res: Response) => {
+app.get('/api/rounds/current', async (_req: Request, res: Response) => {
+  await syncRoundsStateWithKv();
   syncRounds();
   const now = Date.now();
 
@@ -1238,7 +1786,8 @@ app.get('/api/bets/round/:roundId', async (req: Request, res: Response) => {
 
 // User Profile & Ledger Balance (Authenticated)
 app.get('/api/user/profile', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const user = req.authUser!;
+  await syncPaymentLimitsWithKv();
+  const user = resolveUserWithEffectiveLimits(req.authUser!);
   const userId = user.uid;
   const userLedger = await loadUserLedger(userId);
   const userBets = await loadUserRecentBets(userId);
@@ -1271,6 +1820,7 @@ const PlaceBetSchema = z.object({
 });
 
 app.post('/api/bets/place', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  await syncRoundsStateWithKv(true);
   syncRounds();
   const parseResult = PlaceBetSchema.safeParse(req.body);
   if (!parseResult.success) {
@@ -1409,6 +1959,7 @@ const CashoutSchema = z.object({
 });
 
 app.post('/api/bets/cashout', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  await syncRoundsStateWithKv(true);
   syncRounds();
   const parseResult = CashoutSchema.safeParse(req.body);
   if (!parseResult.success) {
@@ -1576,14 +2127,16 @@ app.post('/api/verify', (req: Request, res: Response) => {
   });
 });
 
-// Responsible Gambling Settings Update (Authenticated)
+// Responsible Gambling Settings Update (Authenticated; deposit & withdrawal limits are admin-only)
 const ResponsibleGamblingSchema = z.object({
   dailyDepositLimit: z.number().int().min(0).max(100000000).optional(),
+  dailyWithdrawLimit: z.number().int().min(0).max(100000000).optional(),
   dailyLossLimit: z.number().int().min(0).max(100000000).optional(),
   selfExcludeHours: z.number().int().min(1).max(8760).optional(),
 });
 
 app.post('/api/user/responsible-gambling', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  await syncPaymentLimitsWithKv();
   const parseResult = ResponsibleGamblingSchema.safeParse(req.body);
   if (!parseResult.success) {
     res.status(400).json({ error: parseResult.error.message });
@@ -1591,9 +2144,23 @@ app.post('/api/user/responsible-gambling', requireAuth, async (req: Authenticate
   }
 
   const user = req.authUser!;
-  const { dailyDepositLimit, dailyLossLimit, selfExcludeHours } = parseResult.data;
+  const { dailyDepositLimit, dailyWithdrawLimit, dailyLossLimit, selfExcludeHours } = parseResult.data;
 
-  if (dailyDepositLimit !== undefined) user.dailyDepositLimit = dailyDepositLimit;
+  if ((dailyDepositLimit !== undefined || dailyWithdrawLimit !== undefined) && user.role !== 'admin') {
+    res.status(403).json({
+      error: 'Daily deposit and withdrawal limits are set exclusively by the administrator.',
+    });
+    return;
+  }
+
+  if (dailyDepositLimit !== undefined && user.role === 'admin') {
+    user.dailyDepositLimit = dailyDepositLimit;
+    user.hasCustomPaymentLimits = true;
+  }
+  if (dailyWithdrawLimit !== undefined && user.role === 'admin') {
+    user.dailyWithdrawLimit = dailyWithdrawLimit;
+    user.hasCustomPaymentLimits = true;
+  }
   if (dailyLossLimit !== undefined) user.dailyLossLimit = dailyLossLimit;
 
   if (selfExcludeHours && selfExcludeHours > 0) {
@@ -1606,12 +2173,17 @@ app.post('/api/user/responsible-gambling', requireAuth, async (req: Authenticate
 
   res.json({
     success: true,
-    user,
+    user: resolveUserWithEffectiveLimits(user),
   });
 });
 
-// Admin Dashboard Overview & Config (Authenticated Admin Only)
-app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+// Admin Dashboard Overview & Crash Predictor State (Authenticated Admin Only)
+app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+  await Promise.all([syncRoundsStateWithKv(true), syncPaymentLimitsWithKv(true)]);
+  syncRounds();
+
+  const knownUsers = await loadAllKnownUsers();
+  const now = Date.now();
   let totalWagered = 0;
   let totalPayout = 0;
 
@@ -1623,10 +2195,44 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthenticatedRe
   }
 
   const ggr = totalWagered - totalPayout;
+  const allRounds = Array.from(rounds.values()).sort((a, b) => a.bettingOpensAt - b.bettingOpensAt);
+
+  let active = allRounds.find(r => r.status === 'flying' || r.status === 'betting');
+  if (!active) {
+    active = [...allRounds]
+      .reverse()
+      .find(r => r.status === 'crashed' && now < r.crashTime + GAME_CONFIG.COOLDOWN_MS);
+  }
+  const activeSecret = active ? roundSecrets.get(active.roundId) : undefined;
+  const activeElapsedSec =
+    active && active.status === 'flying' ? Math.max(0, (now - active.startTime) / 1000) : 0;
+  const activeCurrentMultiplier =
+    active && active.status === 'flying'
+      ? getMultiplierAtTime(activeElapsedSec, GAME_CONFIG.GROWTH_RATE)
+      : active?.status === 'crashed'
+      ? activeSecret?.crashPoint ?? active.crashPoint ?? 1.0
+      : 1.0;
+
+  const upcomingRounds = allRounds
+    .filter(r => r.status === 'scheduled' && r.bettingOpensAt > now)
+    .slice(0, 5)
+    .map(r => {
+      const sec = roundSecrets.get(r.roundId);
+      return {
+        roundId: r.roundId,
+        nonce: r.nonce,
+        status: r.status,
+        bettingOpensAt: r.bettingOpensAt,
+        startTime: r.startTime,
+        crashTime: r.crashTime,
+        crashPoint: sec?.crashPoint ?? 2.0,
+        isManualOverride: Boolean(sec?.isManualOverride),
+      };
+    });
 
   res.json({
     stats: {
-      totalUsers: users.size,
+      totalUsers: knownUsers.length,
       totalRounds: rounds.size,
       totalBetsPlaced: bets.size,
       demoGGRCents: Array.from(bets.values()).reduce((acc, b) => acc + (b.amount - (b.payoutAmount || 0)), 0),
@@ -1634,13 +2240,345 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthenticatedRe
       houseEdge: GAME_CONFIG.DEFAULT_HOUSE_EDGE,
       growthRate: GAME_CONFIG.GROWTH_RATE,
     },
-    recentRoundsWithSecrets: Array.from(rounds.values())
+    crashControl,
+    paymentLimits,
+    usersSummary: knownUsers.map(u => ({
+      uid: u.uid,
+      email: u.email,
+      displayName: u.displayName,
+      role: u.role,
+      balance: u.balance,
+      dailyDepositLimit: u.dailyDepositLimit ?? paymentLimits.dailyDepositLimitCents,
+      dailyWithdrawLimit: u.dailyWithdrawLimit ?? paymentLimits.dailyWithdrawLimitCents,
+      hasCustomPaymentLimits: Boolean(u.hasCustomPaymentLimits),
+    })),
+    serverTime: now,
+    activeRound: active
+      ? {
+          ...active,
+          currentMultiplier: activeCurrentMultiplier,
+          crashPoint: activeSecret?.crashPoint ?? active.crashPoint ?? 1.0,
+          isManualOverride: Boolean(activeSecret?.isManualOverride),
+        }
+      : null,
+    upcomingRounds,
+    recentRoundsWithSecrets: allRounds
       .slice(-15)
-      .map(r => ({
-        ...r,
-        secret: r.status === 'crashed' ? roundSecrets.get(r.roundId) : undefined,
-      })),
+      .reverse()
+      .map(r => {
+        const sec = roundSecrets.get(r.roundId);
+        return {
+          ...r,
+          secret: sec
+            ? {
+                roundId: sec.roundId,
+                crashPoint: sec.crashPoint,
+                nonce: sec.nonce,
+                isManualOverride: Boolean(sec.isManualOverride),
+                serverSeed: r.status === 'crashed' ? sec.serverSeed : '',
+              }
+            : undefined,
+        };
+      }),
   });
+});
+
+const AdminPaymentLimitsSchema = z.object({
+  action: z.enum(['set_global', 'set_user', 'reset_user']),
+  dailyDepositLimitCents: z.number().int().min(0).max(100000000).optional(),
+  dailyWithdrawLimitCents: z.number().int().min(0).max(100000000).optional(),
+  userId: z.string().min(1).optional(),
+});
+
+app.post('/api/admin/payment-limits', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  await syncPaymentLimitsWithKv(true);
+  const parsed = AdminPaymentLimitsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid limit settings.' });
+    return;
+  }
+
+  const adminEmail = req.authUser?.email || 'admin';
+  const { action, dailyDepositLimitCents, dailyWithdrawLimitCents, userId } = parsed.data;
+
+  if (action === 'set_global') {
+    if (dailyDepositLimitCents === undefined || dailyWithdrawLimitCents === undefined) {
+      res.status(400).json({ error: 'Both daily deposit and withdrawal limits are required.' });
+      return;
+    }
+    paymentLimits = {
+      dailyDepositLimitCents,
+      dailyWithdrawLimitCents,
+      updatedBy: adminEmail,
+      updatedAt: new Date().toISOString(),
+    };
+    await persistPaymentLimits();
+
+    // Update non-custom users in memory/store so cached objects reflect latest global limits
+    const allUsers = await loadAllKnownUsers();
+    for (const u of allUsers) {
+      if (!u.hasCustomPaymentLimits) {
+        const rawUser = users.get(u.uid);
+        if (rawUser) {
+          rawUser.dailyDepositLimit = dailyDepositLimitCents;
+          rawUser.dailyWithdrawLimit = dailyWithdrawLimitCents;
+          rawUser.updatedAt = new Date().toISOString();
+          await saveUserRecord(rawUser);
+        }
+      }
+    }
+
+    res.json({
+      success: true,
+      message: `Global limits set to $${(dailyDepositLimitCents / 100).toFixed(2)}/day deposit & $${(dailyWithdrawLimitCents / 100).toFixed(2)}/day withdraw.`,
+      paymentLimits,
+    });
+    return;
+  }
+
+  if (!userId) {
+    res.status(400).json({ error: 'Target player userId is required.' });
+    return;
+  }
+  const targetUser = await loadUserById(userId);
+  if (!targetUser) {
+    res.status(404).json({ error: 'Target player account not found.' });
+    return;
+  }
+
+  if (action === 'set_user') {
+    if (dailyDepositLimitCents === undefined || dailyWithdrawLimitCents === undefined) {
+      res.status(400).json({ error: 'Both daily deposit and withdrawal limits are required.' });
+      return;
+    }
+    targetUser.dailyDepositLimit = dailyDepositLimitCents;
+    targetUser.dailyWithdrawLimit = dailyWithdrawLimitCents;
+    targetUser.hasCustomPaymentLimits = true;
+    targetUser.updatedAt = new Date().toISOString();
+    await saveUserRecord(targetUser);
+
+    res.json({
+      success: true,
+      message: `Custom limits saved for ${targetUser.email}: $${(dailyDepositLimitCents / 100).toFixed(2)}/day deposit & $${(dailyWithdrawLimitCents / 100).toFixed(2)}/day withdraw.`,
+      paymentLimits,
+    });
+    return;
+  }
+
+  // reset_user -> inherit global limits
+  targetUser.hasCustomPaymentLimits = false;
+  targetUser.dailyDepositLimit = paymentLimits.dailyDepositLimitCents;
+  targetUser.dailyWithdrawLimit = paymentLimits.dailyWithdrawLimitCents;
+  targetUser.updatedAt = new Date().toISOString();
+  await saveUserRecord(targetUser);
+
+  res.json({
+    success: true,
+    message: `${targetUser.email} reset to global default daily limits.`,
+    paymentLimits,
+  });
+});
+
+const AdminCrashControlSchema = z.object({
+  action: z.enum([
+    'set_mode',
+    'set_current_round',
+    'set_next_round',
+    'queue_round',
+    'set_round',
+    'crash_now',
+    'reset_round_auto',
+    'clear_queue',
+  ]),
+  mode: z.enum(['auto', 'manual']).optional(),
+  crashPoint: z.number().min(1.0).max(1000.0).optional(),
+  roundId: z.string().min(1).optional(),
+  pin: z.boolean().optional(),
+});
+
+app.post('/api/admin/crash-control', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  await syncRoundsStateWithKv(true);
+  syncRounds();
+
+  const parsed = AdminCrashControlSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid crash control parameters.' });
+    return;
+  }
+
+  const adminEmail = req.authUser?.email || 'admin';
+  const { action, mode, crashPoint, roundId, pin } = parsed.data;
+  const now = Date.now();
+  const allRounds = Array.from(rounds.values()).sort((a, b) => a.bettingOpensAt - b.bettingOpensAt);
+
+  try {
+    let message = 'Crash predictor settings updated.';
+
+    if (action === 'set_mode') {
+      const nextMode = mode || 'auto';
+      if (nextMode === 'auto') {
+        crashControl = {
+          mode: 'auto',
+          pinnedCrashPoint: null,
+          queuedCrashPoints: [],
+          updatedBy: adminEmail,
+          updatedAt: new Date().toISOString(),
+        };
+        for (const r of allRounds) {
+          if (r.status === 'scheduled') {
+            revertRoundToAuto(r.roundId, adminEmail);
+          }
+        }
+        message = 'Switched to Auto (Provably Fair) and reset upcoming scheduled rounds.';
+      } else {
+        const normalizedPin = crashPoint !== undefined ? normalizeCrashPointInput(crashPoint) : crashControl.pinnedCrashPoint;
+        crashControl = {
+          ...crashControl,
+          mode: 'manual',
+          pinnedCrashPoint: pin === false ? null : (normalizedPin ?? null),
+          updatedBy: adminEmail,
+          updatedAt: new Date().toISOString(),
+        };
+        if (crashControl.pinnedCrashPoint !== null) {
+          for (const r of allRounds) {
+            if (r.status === 'scheduled') {
+              applyManualCrashPointToRound(r.roundId, crashControl.pinnedCrashPoint, adminEmail);
+            }
+          }
+          message = `Pinned all future rounds to crash at ${crashControl.pinnedCrashPoint.toFixed(2)}x.`;
+        } else {
+          message = 'Switched to Manual prediction mode.';
+        }
+      }
+    } else if (action === 'set_current_round') {
+      if (crashPoint === undefined) {
+        res.status(400).json({ error: 'Crash multiplier is required.' });
+        return;
+      }
+      const active = allRounds.find(r => r.status === 'betting' || r.status === 'flying');
+      if (!active) {
+        res.status(400).json({ error: 'No active betting or flying round right now. Use Set Next Round instead.' });
+        return;
+      }
+      const { secret } = applyManualCrashPointToRound(active.roundId, crashPoint, adminEmail);
+      message = `Current round (${active.roundId}) set to crash at ${secret.crashPoint.toFixed(2)}x.`;
+    } else if (action === 'set_next_round') {
+      if (crashPoint === undefined) {
+        res.status(400).json({ error: 'Crash multiplier is required.' });
+        return;
+      }
+      const nextScheduled = allRounds.find(r => r.status === 'scheduled' && r.bettingOpensAt > now);
+      if (nextScheduled) {
+        const { secret } = applyManualCrashPointToRound(nextScheduled.roundId, crashPoint, adminEmail);
+        message = `Next round (#${nextScheduled.nonce}) set to crash at ${secret.crashPoint.toFixed(2)}x.`;
+      } else {
+        const normalized = normalizeCrashPointInput(crashPoint);
+        crashControl = {
+          ...crashControl,
+          mode: 'manual',
+          queuedCrashPoints: [normalized, ...crashControl.queuedCrashPoints],
+          updatedBy: adminEmail,
+          updatedAt: new Date().toISOString(),
+        };
+        message = `Queued next round crash at ${normalized.toFixed(2)}x.`;
+      }
+    } else if (action === 'queue_round') {
+      if (crashPoint === undefined) {
+        res.status(400).json({ error: 'Crash multiplier is required.' });
+        return;
+      }
+      const normalized = normalizeCrashPointInput(crashPoint);
+      const nextUnpinnedScheduled = allRounds.find(r => {
+        if (r.status !== 'scheduled' || r.bettingOpensAt <= now) return false;
+        const sec = roundSecrets.get(r.roundId);
+        return !sec?.isManualOverride;
+      });
+      if (nextUnpinnedScheduled) {
+        applyManualCrashPointToRound(nextUnpinnedScheduled.roundId, normalized, adminEmail);
+        message = `Scheduled round #${nextUnpinnedScheduled.nonce} set to ${normalized.toFixed(2)}x.`;
+      } else {
+        crashControl = {
+          ...crashControl,
+          mode: 'manual',
+          queuedCrashPoints: [...crashControl.queuedCrashPoints, normalized],
+          updatedBy: adminEmail,
+          updatedAt: new Date().toISOString(),
+        };
+        message = `Added ${normalized.toFixed(2)}x to upcoming crash queue.`;
+      }
+    } else if (action === 'set_round') {
+      if (!roundId || crashPoint === undefined) {
+        res.status(400).json({ error: 'roundId and crashPoint are required.' });
+        return;
+      }
+      const { secret } = applyManualCrashPointToRound(roundId, crashPoint, adminEmail);
+      message = `Round ${roundId} set to crash at ${secret.crashPoint.toFixed(2)}x.`;
+    } else if (action === 'crash_now') {
+      const flying =
+        (roundId ? rounds.get(roundId) : undefined) ||
+        allRounds.find(r => r.status === 'flying');
+      if (!flying || flying.status !== 'flying') {
+        res.status(400).json({ error: 'Plane is not currently flying.' });
+        return;
+      }
+      const secret = roundSecrets.get(flying.roundId);
+      if (!secret) {
+        res.status(404).json({ error: 'Round secret missing.' });
+        return;
+      }
+      const elapsedSec = Math.max(0, (now - flying.startTime) / 1000);
+      const currentMultiplier = Math.max(
+        1.0,
+        getMultiplierAtTime(elapsedSec, GAME_CONFIG.GROWTH_RATE)
+      );
+      secret.crashPoint = currentMultiplier;
+      secret.isManualOverride = true;
+      flying.crashTime = now;
+      syncRounds();
+      realignScheduledRoundsFrom(flying);
+      crashControl = {
+        ...crashControl,
+        updatedBy: adminEmail,
+        updatedAt: new Date().toISOString(),
+      };
+      message = `Plane crashed immediately at ${currentMultiplier.toFixed(2)}x.`;
+    } else if (action === 'reset_round_auto') {
+      if (!roundId) {
+        res.status(400).json({ error: 'roundId is required.' });
+        return;
+      }
+      const { secret } = revertRoundToAuto(roundId, adminEmail);
+      message = `Round ${roundId} restored to Auto (${secret.crashPoint.toFixed(2)}x).`;
+    } else if (action === 'clear_queue') {
+      crashControl = {
+        ...crashControl,
+        mode: 'auto',
+        pinnedCrashPoint: null,
+        queuedCrashPoints: [],
+        updatedBy: adminEmail,
+        updatedAt: new Date().toISOString(),
+      };
+      for (const r of allRounds) {
+        if (r.status === 'scheduled') {
+          revertRoundToAuto(r.roundId, adminEmail);
+        }
+      }
+      message = 'Cleared manual queue/pin and reverted upcoming scheduled rounds to Auto.';
+    }
+
+    syncRounds();
+    await persistCrashAndRoundsState();
+
+    res.json({
+      success: true,
+      message,
+      crashControl,
+    });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to apply crash control update.',
+    });
+  }
 });
 
 /* ----------------------------------------------------
@@ -1675,6 +2613,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
   const uid = `user_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const passwordHash = hashPassword(password);
 
+  await syncPaymentLimitsWithKv();
   const newUser: UserProfile = {
     uid,
     email: normalizedEmail,
@@ -1689,9 +2628,10 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     ageVerified: true,
     dateOfBirth: '1998-06-15',
     kycStatus: 'verified',
-    role: 'user',
+    role: isAdminEmail(normalizedEmail) ? 'admin' : 'user',
     selfExcludedUntil: null,
-    dailyDepositLimit: 100000,
+    dailyDepositLimit: paymentLimits.dailyDepositLimitCents,
+    dailyWithdrawLimit: paymentLimits.dailyWithdrawLimitCents,
     dailyLossLimit: 50000,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -1720,7 +2660,12 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
 
   const token = await createSession(uid);
   setSessionCookie(req, res, token);
-  res.json({ success: true, user: newUser, token, expiresInMs: SESSION_TTL_MS });
+  res.json({
+    success: true,
+    user: resolveUserWithEffectiveLimits(newUser),
+    token,
+    expiresInMs: SESSION_TTL_MS,
+  });
 });
 
 app.get('/api/auth/status', async (_req: Request, res: Response) => {
@@ -1792,9 +2737,21 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     return;
   }
 
+  await syncPaymentLimitsWithKv();
+  if (isAdminEmail(found.user.email) && found.user.role !== 'admin') {
+    found.user.role = 'admin';
+    found.user.updatedAt = new Date().toISOString();
+    await saveUserRecord(found.user);
+  }
+
   const token = await createSession(found.user.uid);
   setSessionCookie(req, res, token);
-  res.json({ success: true, user: found.user, token, expiresInMs: SESSION_TTL_MS });
+  res.json({
+    success: true,
+    user: resolveUserWithEffectiveLimits(found.user),
+    token,
+    expiresInMs: SESSION_TTL_MS,
+  });
 });
 
 app.post('/api/auth/logout', async (req: Request, res: Response) => {
@@ -1824,6 +2781,7 @@ const DepositSchema = z.object({
 });
 
 app.post('/api/payments/deposit', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  await syncPaymentLimitsWithKv(true);
   const result = DepositSchema.safeParse(req.body);
   if (!result.success) {
     res.status(400).json({ error: result.error.message || 'Invalid deposit parameters' });
@@ -1834,9 +2792,13 @@ app.post('/api/payments/deposit', requireAuth, async (req: AuthenticatedRequest,
   const userId = user.uid;
   const { method, amountCents, currency, phoneNumber, cryptoAddress, cryptoCoin } = result.data;
 
-  if (user.dailyDepositLimit !== undefined && amountCents > user.dailyDepositLimit) {
+  const effectiveLimits = resolveUserWithEffectiveLimits(user);
+  const maxDailyDeposit = effectiveLimits.dailyDepositLimit ?? paymentLimits.dailyDepositLimitCents;
+  const { depositedTodayCents } = await getTodayTransferTotals(userId);
+  if (depositedTodayCents + amountCents > maxDailyDeposit) {
+    const remainingCents = Math.max(0, maxDailyDeposit - depositedTodayCents);
     res.status(400).json({
-      error: `Deposit exceeds your daily limit of $${(user.dailyDepositLimit / 100).toFixed(2)}.`,
+      error: `Deposit exceeds the admin daily deposit limit of $${(maxDailyDeposit / 100).toFixed(2)}/day ($${(remainingCents / 100).toFixed(2)} remaining today).`,
     });
     return;
   }
@@ -1909,6 +2871,7 @@ const WithdrawSchema = z.object({
 });
 
 app.post('/api/payments/withdraw', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  await syncPaymentLimitsWithKv(true);
   const result = WithdrawSchema.safeParse(req.body);
   if (!result.success) {
     res.status(400).json({ error: result.error.message || 'Invalid withdrawal parameters' });
@@ -1918,6 +2881,17 @@ app.post('/api/payments/withdraw', requireAuth, async (req: AuthenticatedRequest
   const user = req.authUser!;
   const userId = user.uid;
   const { method, amountCents, currency, phoneNumber, cryptoAddress, accountName } = result.data;
+
+  const effectiveLimits = resolveUserWithEffectiveLimits(user);
+  const maxDailyWithdraw = effectiveLimits.dailyWithdrawLimit ?? paymentLimits.dailyWithdrawLimitCents;
+  const { withdrawnTodayCents } = await getTodayTransferTotals(userId);
+  if (withdrawnTodayCents + amountCents > maxDailyWithdraw) {
+    const remainingCents = Math.max(0, maxDailyWithdraw - withdrawnTodayCents);
+    res.status(400).json({
+      error: `Withdrawal exceeds the admin daily withdrawal limit of $${(maxDailyWithdraw / 100).toFixed(2)}/day ($${(remainingCents / 100).toFixed(2)} remaining today).`,
+    });
+    return;
+  }
 
   if (user.balance < amountCents) {
     res.status(400).json({

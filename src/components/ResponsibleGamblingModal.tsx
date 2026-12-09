@@ -19,9 +19,6 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
   user,
   onUpdateSettings,
 }) => {
-  const [depositLimit, setDepositLimit] = useState<string>(
-    String((user.dailyDepositLimit || 100000) / 100)
-  );
   const [lossLimit, setLossLimit] = useState<string>(
     String((user.dailyLossLimit || 50000) / 100)
   );
@@ -31,12 +28,14 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
 
   if (!isOpen) return null;
 
+  const adminDepositLimitDollars = ((user.dailyDepositLimit ?? 100000) / 100).toFixed(2);
+  const adminWithdrawLimitDollars = ((user.dailyWithdrawLimit ?? 50000) / 100).toFixed(2);
+
   const handleSave = async () => {
     setIsSaving(true);
     setSavedMsg(null);
     try {
       await onUpdateSettings({
-        dailyDepositLimit: Math.round(parseFloat(depositLimit) * 100),
         dailyLossLimit: Math.round(parseFloat(lossLimit) * 100),
         selfExcludeHours: excludeOption > 0 ? excludeOption : undefined,
       });
@@ -59,7 +58,7 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
             <div>
               <h2 className="text-xl font-black">Responsible Gaming & Limits</h2>
               <p className="text-xs text-zinc-400">
-                Safety controls, self-exclusion, and deposit safeguards
+                Safety controls, self-exclusion, and admin payment limits
               </p>
             </div>
           </div>
@@ -84,17 +83,28 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
             </span>
           </div>
 
-          {/* Daily Deposit Limit */}
-          <div>
-            <label className="block text-zinc-400 font-semibold mb-1">
-              Daily Deposit Limit ($)
-            </label>
-            <input
-              type="number"
-              value={depositLimit}
-              onChange={(e) => setDepositLimit(e.target.value)}
-              className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl font-mono text-zinc-200 outline-none focus:border-blue-500"
-            />
+          {/* Admin-Managed Daily Deposit & Withdrawal Limits */}
+          <div className="p-3.5 bg-zinc-950 border border-zinc-800 rounded-xl space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-zinc-200">Daily Deposit & Withdrawal Limits</span>
+              <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold text-[10px] uppercase">
+                Set by Admin
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <div className="p-2.5 rounded-lg bg-zinc-900 border border-zinc-800">
+                <span className="text-[10px] text-zinc-400 uppercase block">Daily Deposit Cap</span>
+                <span className="font-mono font-black text-emerald-400 text-sm">
+                  ${adminDepositLimitDollars}/day
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-zinc-900 border border-zinc-800">
+                <span className="text-[10px] text-zinc-400 uppercase block">Daily Withdraw Cap</span>
+                <span className="font-mono font-black text-blue-400 text-sm">
+                  ${adminWithdrawLimitDollars}/day
+                </span>
+              </div>
+            </div>
           </div>
 
           {/* Daily Loss Limit */}

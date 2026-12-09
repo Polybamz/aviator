@@ -22,6 +22,15 @@ export interface RoundSecretDoc {
   serverSeed: string;
   crashPoint: number;
   nonce: number;
+  isManualOverride?: boolean;
+}
+
+export interface AdminCrashControl {
+  mode: 'auto' | 'manual';
+  pinnedCrashPoint: number | null;
+  queuedCrashPoints: number[];
+  updatedBy?: string;
+  updatedAt: string;
 }
 
 export type BetStatus = 'placed' | 'cashed_out' | 'lost' | 'refunded';
@@ -85,6 +94,13 @@ export interface PaymentTransaction {
   createdAt: string;
 }
 
+export interface AdminPaymentLimits {
+  dailyDepositLimitCents: number;
+  dailyWithdrawLimitCents: number;
+  updatedBy?: string;
+  updatedAt: string;
+}
+
 export interface UserProfile {
   uid: string;
   email: string;
@@ -102,6 +118,8 @@ export interface UserProfile {
   role: 'user' | 'admin';
   selfExcludedUntil?: string | null;
   dailyDepositLimit?: number;
+  dailyWithdrawLimit?: number;
+  hasCustomPaymentLimits?: boolean;
   dailyLossLimit?: number;
   createdAt: string;
   updatedAt: string;

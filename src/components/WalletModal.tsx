@@ -52,6 +52,26 @@ export const WalletModal: React.FC<WalletModalProps> = ({
 
   if (!isOpen) return null;
 
+  const nowDate = new Date();
+  const todayStartMs = Date.UTC(
+    nowDate.getUTCFullYear(),
+    nowDate.getUTCMonth(),
+    nowDate.getUTCDate()
+  );
+  const depositedTodayCents = ledger.reduce((acc, entry) => {
+    if (entry.isDemo || entry.type !== 'deposit') return acc;
+    return new Date(entry.createdAt).getTime() >= todayStartMs ? acc + Math.abs(entry.amount) : acc;
+  }, 0);
+  const withdrawnTodayCents = ledger.reduce((acc, entry) => {
+    if (entry.isDemo || entry.type !== 'withdrawal') return acc;
+    return new Date(entry.createdAt).getTime() >= todayStartMs ? acc + Math.abs(entry.amount) : acc;
+  }, 0);
+
+  const dailyDepositLimitCents = user.dailyDepositLimit ?? 100000;
+  const dailyWithdrawLimitCents = user.dailyWithdrawLimit ?? 50000;
+  const remainingDepositCents = Math.max(0, dailyDepositLimitCents - depositedTodayCents);
+  const remainingWithdrawCents = Math.max(0, dailyWithdrawLimitCents - withdrawnTodayCents);
+
   // Handle Demo Top-up
   const handleTopup = async () => {
     setIsProcessing(true);
@@ -285,6 +305,17 @@ export const WalletModal: React.FC<WalletModalProps> = ({
           {/* DEPOSIT TAB */}
           {activeTab === 'deposit' && (
             <form onSubmit={handleDeposit} className="space-y-4 text-xs">
+              <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-[11px]">
+                <span className="text-zinc-400">
+                  Admin Daily Deposit Limit:{' '}
+                  <strong className="text-zinc-200 font-mono">
+                    ${(dailyDepositLimitCents / 100).toFixed(2)}/day
+                  </strong>
+                </span>
+                <span className="text-emerald-400 font-mono font-bold">
+                  ${(remainingDepositCents / 100).toFixed(2)} left today
+                </span>
+              </div>
               <div>
                 <label className="block text-zinc-400 font-semibold mb-1.5">
                   Select Deposit Method
@@ -419,6 +450,17 @@ export const WalletModal: React.FC<WalletModalProps> = ({
           {/* WITHDRAW TAB */}
           {activeTab === 'withdraw' && (
             <form onSubmit={handleWithdrawal} className="space-y-4 text-xs">
+              <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-[11px]">
+                <span className="text-zinc-400">
+                  Admin Daily Withdraw Limit:{' '}
+                  <strong className="text-zinc-200 font-mono">
+                    ${(dailyWithdrawLimitCents / 100).toFixed(2)}/day
+                  </strong>
+                </span>
+                <span className="text-blue-400 font-mono font-bold">
+                  ${(remainingWithdrawCents / 100).toFixed(2)} left today
+                </span>
+              </div>
               <div>
                 <label className="block text-zinc-400 font-semibold mb-1.5">
                   Select Payout Destination
