@@ -14,7 +14,6 @@ import { CompactAllBetsPanel } from './components/CompactAllBetsPanel.tsx';
 import { LiveBetsPanel } from './components/LiveBetsPanel.tsx';
 import { ProvablyFairModal } from './components/ProvablyFairModal.tsx';
 import { WalletModal } from './components/WalletModal.tsx';
-import { ResponsibleGamblingModal } from './components/ResponsibleGamblingModal.tsx';
 import { ROUTES, navigate } from './lib/router.ts';
 import type {
   BetDoc,
@@ -68,7 +67,6 @@ export default function App() {
   const [isProvablyFairOpen, setIsProvablyFairOpen] = useState<boolean>(false);
   const [selectedRoundForVerify, setSelectedRoundForVerify] = useState<RoundDoc | null>(null);
   const [isWalletOpen, setIsWalletOpen] = useState<boolean>(false);
-  const [isResponsibleGamingOpen, setIsResponsibleGamingOpen] = useState<boolean>(false);
   const [realMoneyEnabled, setRealMoneyEnabled] = useState<boolean>(true);
 
   const lastRoundIdRef = useRef<string | null>(null);
@@ -112,7 +110,6 @@ export default function App() {
     setPanel2Bet(null);
     setActivePlayMode('demo');
     setIsWalletOpen(false);
-    setIsResponsibleGamingOpen(false);
     setIsProvablyFairOpen(false);
     setIsMobileLiveBetsOpen(false);
     goToLogin(notice);
@@ -472,40 +469,6 @@ export default function App() {
     fetchUserProfile();
   };
 
-  // Responsible Gambling Settings Update
-  const handleUpdateResponsibleGaming = async (settings: {
-    dailyDepositLimit?: number;
-    dailyLossLimit?: number;
-    selfExcludeHours?: number;
-  }) => {
-    if (!user) {
-      goToLogin();
-      return;
-    }
-    const res = await fetch('/api/user/responsible-gambling', {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',
-        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      },
-      body: JSON.stringify(settings),
-    });
-
-    if (res.status === 401) {
-      clearAuthSession();
-      throw new Error('Session expired. Please sign in again.');
-    }
-
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to update settings');
-    }
-
-    fetchUserProfile();
-  };
-
   const handleSelectHistoryRound = (round: RoundDoc) => {
     if (!user) {
       goToLogin();
@@ -550,13 +513,6 @@ export default function App() {
           }
           setSelectedRoundForVerify(null);
           setIsProvablyFairOpen(true);
-        }}
-        onOpenResponsibleGaming={() => {
-          if (!user) {
-            goToLogin();
-          } else {
-            setIsResponsibleGamingOpen(true);
-          }
         }}
         onOpenAdmin={() => navigate(ROUTES.admin)}
         onOpenAuth={() => goToLogin()}
@@ -801,16 +757,6 @@ export default function App() {
               type="button"
               onClick={() => {
                 if (!user) goToLogin();
-                else setIsResponsibleGamingOpen(true);
-              }}
-              className="hover:text-zinc-300 transition"
-            >
-              Limits & Self-Exclusion
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (!user) goToLogin();
                 else setIsWalletOpen(true);
               }}
               className="hover:text-zinc-300 transition"
@@ -832,16 +778,6 @@ export default function App() {
           onTopUpDemo={handleTopUpDemo}
           onRefreshUser={fetchUserProfile}
           realMoneyEnabled={realMoneyEnabled}
-        />
-      )}
-
-      {user && (
-        <ResponsibleGamblingModal
-          key={user.currency}
-          isOpen={isResponsibleGamingOpen}
-          onClose={() => setIsResponsibleGamingOpen(false)}
-          user={user}
-          onUpdateSettings={handleUpdateResponsibleGaming}
         />
       )}
 

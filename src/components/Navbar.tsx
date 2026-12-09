@@ -3,7 +3,6 @@ import {
   ShieldCheck,
   Volume2,
   VolumeX,
-  Settings,
   Crown,
   LogOut,
   LogIn,
@@ -25,7 +24,6 @@ interface NavbarProps {
   onTogglePlayMode: (mode: 'real' | 'demo') => void;
   onOpenWallet: () => void;
   onOpenProvablyFair: () => void;
-  onOpenResponsibleGaming: () => void;
   onOpenAdmin: () => void;
   onOpenAuth: () => void;
   onLogout: () => void;
@@ -37,7 +35,6 @@ export const Navbar: React.FC<NavbarProps> = ({
   onTogglePlayMode,
   onOpenWallet,
   onOpenProvablyFair,
-  onOpenResponsibleGaming,
   onOpenAdmin,
   onOpenAuth,
   onLogout,
@@ -196,15 +193,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={onOpenResponsibleGaming}
-                  title="Responsible Gaming Limits"
-                  className="p-2 rounded-xl bg-zinc-900 border border-zinc-700/80 text-zinc-400 hover:text-white transition cursor-pointer"
-                >
-                  <Settings className="w-4 h-4" />
-                </button>
-
                 {user.role === 'admin' && (
                   <button
                     type="button"
@@ -343,26 +331,8 @@ export const Navbar: React.FC<NavbarProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
-                  setIsMobileMenuOpen(false);
-                  if (!user) onOpenAuth();
-                  else onOpenResponsibleGaming();
-                }}
-                className="p-3 rounded-2xl bg-zinc-800/80 border border-zinc-700/60 flex items-center gap-2.5 text-left active:scale-98 transition"
-              >
-                <div className="p-2 rounded-xl bg-purple-500/20 text-purple-400">
-                  <Settings className="w-4 h-4" />
-                </div>
-                <div>
-                  <span className="text-xs font-bold text-white block">Limits & Safety</span>
-                  <span className="text-[10px] text-zinc-400">Daily Loss/Deposit</span>
-                </div>
-              </button>
-
-              <button
-                type="button"
                 onClick={handleToggleMute}
-                className="p-3 rounded-2xl bg-zinc-800/80 border border-zinc-700/60 flex items-center gap-2.5 text-left active:scale-98 transition"
+                className="col-span-2 p-3 rounded-2xl bg-zinc-800/80 border border-zinc-700/60 flex items-center gap-2.5 text-left active:scale-98 transition"
               >
                 <div className="p-2 rounded-xl bg-amber-500/20 text-amber-400">
                   {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
