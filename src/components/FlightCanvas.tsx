@@ -19,6 +19,15 @@ export const FlightCanvas: React.FC<FlightCanvasProps> = ({
   const lastStateRef = useRef<string>('');
   const lastMultiplierRef = useRef<number>(1.0);
 
+  // Keep the latest props in refs so the animation loop runs once and is not torn down
+  // and rebuilt on every poll (which reset the star field and exhaust particles).
+  const roundRef = useRef<RoundDoc | null>(currentRound);
+  const offsetRef = useRef<number>(serverTimeOffset);
+  const onTickRef = useRef<typeof onMultiplierTick>(onMultiplierTick);
+  roundRef.current = currentRound;
+  offsetRef.current = serverTimeOffset;
+  onTickRef.current = onMultiplierTick;
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -54,8 +63,10 @@ export const FlightCanvas: React.FC<FlightCanvasProps> = ({
       const width = rect.width;
       const height = rect.height;
 
+      const currentRound = roundRef.current;
+      const onMultiplierTick = onTickRef.current;
       // Current estimated server time
-      const estimatedServerNow = Date.now() + serverTimeOffset;
+      const estimatedServerNow = Date.now() + offsetRef.current;
 
       ctx.clearRect(0, 0, width, height);
 
@@ -100,7 +111,12 @@ export const FlightCanvas: React.FC<FlightCanvasProps> = ({
         return;
       }
 
-      const status = currentRound.status;
+      // Take-off time is public, so switch from countdown to flight locally without waiting
+      // for the next poll. The crash itself is only known once the server reports it.
+      const status =
+        currentRound.status === 'betting' && estimatedServerNow >= currentRound.startTime
+          ? 'flying'
+          : currentRound.status;
 
       // Detect state transitions for sound
       if (lastStateRef.current !== status) {
@@ -347,7 +363,7 @@ export const FlightCanvas: React.FC<FlightCanvasProps> = ({
         cancelAnimationFrame(animFrameRef.current);
       }
     };
-  }, [currentRound, serverTimeOffset, onMultiplierTick]);
+  }, []);
 
   return (
     <div className="relative w-full h-[220px] xs:h-[250px] sm:h-[350px] md:h-[400px] rounded-2xl overflow-hidden border border-zinc-800/90 bg-[#07090e] shadow-2xl touch-none select-none">

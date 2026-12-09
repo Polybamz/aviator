@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
 import type { BetDoc } from '../types/game.ts';
+import { convertMinor, formatMoney, normalizeCurrency } from '../lib/currency.ts';
 
 interface LiveBetsPanelProps {
   currentRoundBets: BetDoc[];
   myRecentBets: BetDoc[];
+  /** Pool total is shown in this currency */
+  viewerCurrency?: string;
   currentMultiplier: number;
   isAuthenticated?: boolean;
   onRequireAuth?: () => void;
@@ -12,13 +15,20 @@ interface LiveBetsPanelProps {
 export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
   currentRoundBets,
   myRecentBets,
+  viewerCurrency = 'USD',
   currentMultiplier: _currentMultiplier,
   isAuthenticated = false,
   onRequireAuth,
 }) => {
   const [tab, setTab] = useState<'all' | 'my'>('all');
 
-  const totalWageredCents = currentRoundBets.reduce((acc, b) => acc + b.amount, 0);
+  // Bets come in USD and XAF: convert each to the viewer's currency at the indicative rate
+  const viewer = normalizeCurrency(viewerCurrency);
+  const poolIsMixed = currentRoundBets.some(b => normalizeCurrency(b.currency) !== viewer);
+  const totalWagered = currentRoundBets.reduce(
+    (acc, b) => acc + convertMinor(b.amount, normalizeCurrency(b.currency), viewer),
+    0
+  );
 
   const handleTabChange = (nextTab: 'all' | 'my') => {
     if (nextTab === 'my' && !isAuthenticated) {
@@ -59,7 +69,7 @@ export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
 
         {tab === 'all' && (
           <div className="text-[11px] font-mono text-zinc-400 font-semibold">
-            ${(totalWageredCents / 100).toFixed(2)} pool
+            {poolIsMixed ? '≈ ' : ''}{formatMoney(totalWagered, viewer)} pool
           </div>
         )}
       </div>
@@ -97,7 +107,7 @@ export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
                   </div>
 
                   <div className="col-span-3 text-right font-mono text-zinc-400 font-medium">
-                    ${(bet.amount / 100).toFixed(2)}
+                    {formatMoney(bet.amount, bet.currency)}
                   </div>
 
                   <div className="col-span-2 text-right font-mono font-bold">
@@ -113,7 +123,7 @@ export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
                   <div className="col-span-3 text-right font-mono font-bold">
                     {bet.payoutAmount ? (
                       <span className="text-emerald-400">
-                        +${(bet.payoutAmount / 100).toFixed(2)}
+                        {formatMoney(bet.payoutAmount, bet.currency, { signed: true })}
                       </span>
                     ) : (
                       <span className="text-zinc-600">-</span>
@@ -146,12 +156,21 @@ export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
                       : 'text-amber-400'
                   }`}
                 >
-                  {bet.status}
+                  {bet.status === 'cashed_out'
+                    ? 'Won'
+                    : bet.status === 'lost'
+                    ? 'Lost'
+                    : bet.status === 'refunded'
+                    ? 'Refund'
+                    : 'Active'}
                 </span>
+                {bet.isDemo && (
+                  <span className="text-[9px] text-zinc-500 font-semibold">demo</span>
+                )}
               </div>
 
               <div className="col-span-3 text-right font-mono text-zinc-300">
-                ${(bet.amount / 100).toFixed(2)}
+                {formatMoney(bet.amount, bet.currency)}
               </div>
 
               <div className="col-span-2 text-right font-mono font-bold text-amber-400">
@@ -161,10 +180,10 @@ export const LiveBetsPanel: React.FC<LiveBetsPanelProps> = ({
               <div className="col-span-3 text-right font-mono font-bold">
                 {bet.payoutAmount ? (
                   <span className="text-emerald-400">
-                    +${(bet.payoutAmount / 100).toFixed(2)}
+                    {formatMoney(bet.payoutAmount, bet.currency, { signed: true })}
                   </span>
                 ) : bet.status === 'lost' ? (
-                  <span className="text-red-500">-${(bet.amount / 100).toFixed(2)}</span>
+                  <span className="text-red-500">-{formatMoney(bet.amount, bet.currency)}</span>
                 ) : (
                   <span className="text-zinc-500">active</span>
                 )}

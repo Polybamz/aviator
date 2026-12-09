@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ShieldCheck, X } from 'lucide-react';
 import { calculateCrashPoint } from '../lib/provably-fair.ts';
 import type { RoundDoc } from '../types/game.ts';
@@ -32,7 +32,24 @@ export const ProvablyFairModal: React.FC<ProvablyFairModalProps> = ({
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  // The modal stays mounted, so reload inputs whenever it opens or a different round is picked
+  useEffect(() => {
+    if (!isOpen) return;
+    setServerSeed(selectedRound?.revealedSeed || '');
+    setNonce(selectedRound ? String(selectedRound.nonce) : '');
+    setHouseEdge('0.03');
+    setCalcResult(null);
+    setError(null);
+  }, [isOpen, selectedRound?.roundId]);
+
   if (!isOpen) return null;
+
+  const seedHashMatches =
+    calcResult && selectedRound ? calcResult.seedHash === selectedRound.seedHash : null;
+  const crashPointMatches =
+    calcResult && selectedRound && typeof selectedRound.crashPoint === 'number'
+      ? Math.abs(calcResult.crashPoint - selectedRound.crashPoint) < 0.005
+      : null;
 
   const handleVerify = async () => {
     if (!serverSeed.trim()) {
@@ -84,6 +101,27 @@ export const ProvablyFairModal: React.FC<ProvablyFairModalProps> = ({
 
         {/* Verification Inputs */}
         <div className="mt-5 space-y-4 text-xs">
+          {selectedRound && (
+            <div className="p-3 bg-zinc-950 border border-zinc-800 rounded-xl grid grid-cols-2 gap-2">
+              <div>
+                <span className="text-zinc-500 block">Round</span>
+                <span className="font-mono text-zinc-200">#{selectedRound.nonce}</span>
+              </div>
+              <div>
+                <span className="text-zinc-500 block">Actual crash</span>
+                <span className="font-mono font-bold text-amber-400">
+                  {typeof selectedRound.crashPoint === 'number'
+                    ? `${selectedRound.crashPoint.toFixed(2)}x`
+                    : 'Not crashed yet'}
+                </span>
+              </div>
+              <div className="col-span-2">
+                <span className="text-zinc-500 block">Seed hash published before the round</span>
+                <span className="font-mono text-[11px] text-zinc-300 break-all">{selectedRound.seedHash}</span>
+              </div>
+            </div>
+          )}
+
           <div>
             <label className="block text-zinc-400 font-semibold mb-1">
               Revealed Server Seed (Hex 64-char string)
@@ -154,8 +192,24 @@ export const ProvablyFairModal: React.FC<ProvablyFairModalProps> = ({
                 </span>
               </div>
 
+              {(seedHashMatches !== null || crashPointMatches !== null) && (
+                <div
+                  className={`p-2.5 rounded-lg border font-semibold ${
+                    seedHashMatches !== false && crashPointMatches !== false
+                      ? 'bg-emerald-950/50 border-emerald-700 text-emerald-300'
+                      : 'bg-red-950/50 border-red-700 text-red-300'
+                  }`}
+                >
+                  {seedHashMatches === false
+                    ? 'MISMATCH: this seed does not hash to the seed hash published before the round.'
+                    : crashPointMatches === false
+                    ? `MISMATCH: the seed derives ${calcResult.crashPoint.toFixed(2)}x but the round crashed at ${selectedRound?.crashPoint?.toFixed(2)}x.`
+                    : 'VERIFIED: seed matches the published hash and the derived crash point matches the round result.'}
+                </div>
+              )}
+
               <div>
-                <span className="text-zinc-400 block font-semibold">Published Seed Hash (SHA-256):</span>
+                <span className="text-zinc-400 block font-semibold">SHA-256 of entered seed:</span>
                 <p className="font-mono text-[11px] text-zinc-300 break-all select-all bg-zinc-900 p-2 rounded-lg mt-0.5">
                   {calcResult.seedHash}
                 </p>

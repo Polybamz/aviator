@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { sound } from '../lib/sound.ts';
 import type { UserProfile } from '../types/game.ts';
+import { formatMoney } from '../lib/currency.ts';
 
 interface NavbarProps {
   user: UserProfile | null;
@@ -78,7 +79,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <path d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z" />
                 </svg>
               </div>
-              <div>
+              {/* Wordmark hidden on mobile to free space; the plane logo stays */}
+              <div className="hidden sm:block">
                 <span className="font-black text-lg sm:text-xl tracking-tight text-white flex items-center gap-1">
                   AVIATOR
                   <span className="text-[9px] uppercase font-black px-1 py-0.5 rounded bg-red-600/30 text-red-400 border border-red-500/40 hidden xs:inline">
@@ -166,7 +168,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                       isRealActive ? 'text-emerald-400' : 'text-amber-400'
                     }`}
                   >
-                    ${(currentDisplayBalance / 100).toFixed(2)}
+                    {formatMoney(currentDisplayBalance, user.currency)}
                   </span>
                 </div>
                 <span className="p-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black text-xs flex items-center justify-center">

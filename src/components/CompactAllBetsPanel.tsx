@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
 import { Users, TrendingUp } from 'lucide-react';
 import type { BetDoc } from '../types/game.ts';
+import { convertMinor, formatMoney, normalizeCurrency } from '../lib/currency.ts';
 
 interface CompactAllBetsPanelProps {
   currentRoundBets: BetDoc[];
   myRecentBets: BetDoc[];
+  /** Pool total is shown in this currency */
+  viewerCurrency?: string;
   isAuthenticated?: boolean;
   onRequireAuth?: () => void;
 }
@@ -12,12 +15,18 @@ interface CompactAllBetsPanelProps {
 export const CompactAllBetsPanel: React.FC<CompactAllBetsPanelProps> = ({
   currentRoundBets,
   myRecentBets,
+  viewerCurrency = 'USD',
   isAuthenticated = false,
   onRequireAuth,
 }) => {
   const [activeTab, setActiveTab] = useState<'all' | 'my'>('all');
 
-  const totalPoolCents = currentRoundBets.reduce((acc, b) => acc + b.amount, 0);
+  const viewer = normalizeCurrency(viewerCurrency);
+  const poolIsMixed = currentRoundBets.some(b => normalizeCurrency(b.currency) !== viewer);
+  const totalPool = currentRoundBets.reduce(
+    (acc, b) => acc + convertMinor(b.amount, normalizeCurrency(b.currency), viewer),
+    0
+  );
 
   const handleTabClick = (target: 'all' | 'my') => {
     if (target === 'my' && !isAuthenticated) {
@@ -59,7 +68,7 @@ export const CompactAllBetsPanel: React.FC<CompactAllBetsPanelProps> = ({
 
         {activeTab === 'all' && (
           <span className="text-[9px] font-mono text-zinc-400 font-semibold truncate">
-            ${(totalPoolCents / 100).toFixed(0)} pool
+            {poolIsMixed ? '≈ ' : ''}{formatMoney(totalPool, viewer)} pool
           </span>
         )}
       </div>
@@ -101,13 +110,13 @@ export const CompactAllBetsPanel: React.FC<CompactAllBetsPanelProps> = ({
                   </div>
 
                   <div className="col-span-3 text-right font-mono text-zinc-400 font-medium">
-                    ${(bet.amount / 100).toFixed(2)}
+                    {formatMoney(bet.amount, bet.currency)}
                   </div>
 
                   <div className="col-span-4 text-right font-mono font-bold truncate">
                     {bet.payoutAmount ? (
                       <span className="text-emerald-400 font-black">
-                        ${(bet.payoutAmount / 100).toFixed(2)}{' '}
+                        {formatMoney(bet.payoutAmount, bet.currency)}{' '}
                         <span className="text-[8px] text-emerald-500/80">
                           ({bet.cashedOutMultiplier?.toFixed(1)}x)
                         </span>
@@ -145,16 +154,16 @@ export const CompactAllBetsPanel: React.FC<CompactAllBetsPanelProps> = ({
               </div>
 
               <div className="col-span-3 text-right font-mono text-zinc-400">
-                ${(bet.amount / 100).toFixed(2)}
+                {formatMoney(bet.amount, bet.currency)}
               </div>
 
               <div className="col-span-4 text-right font-mono font-bold">
                 {bet.payoutAmount ? (
                   <span className="text-emerald-400">
-                    +${(bet.payoutAmount / 100).toFixed(2)}
+                    {formatMoney(bet.payoutAmount, bet.currency, { signed: true })}
                   </span>
                 ) : bet.status === 'lost' ? (
-                  <span className="text-red-400/80 font-normal">-$0</span>
+                  <span className="text-red-400/80 font-normal">-{formatMoney(bet.amount, bet.currency)}</span>
                 ) : (
                   <span className="text-amber-400 font-normal">In flight</span>
                 )}

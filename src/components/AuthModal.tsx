@@ -12,6 +12,13 @@ import {
   UserPlus,
 } from 'lucide-react';
 import type { UserProfile } from '../types/game.ts';
+import {
+  SUPPORTED_CURRENCIES,
+  XAF_COUNTRIES,
+  currencyConfig,
+  formatMoney,
+  type CurrencyCode,
+} from '../lib/currency.ts';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -19,6 +26,8 @@ interface AuthModalProps {
   onAuthSuccess: (user: UserProfile, token: string) => void;
   canDismiss?: boolean;
   notice?: string | null;
+  /** 'page' renders the card on its own full page (the /login route) instead of an overlay. */
+  variant?: 'modal' | 'page';
 }
 
 const COUNTRIES = [
@@ -35,12 +44,16 @@ const COUNTRIES = [
   { code: 'FR', name: 'France / EU', dial: '+33', currency: 'EUR' },
 ];
 
+const defaultCurrencyFor = (countryCode: string): CurrencyCode =>
+  XAF_COUNTRIES.includes(countryCode) ? 'XAF' : 'USD';
+
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   onClose,
   onAuthSuccess,
   canDismiss = false,
   notice = null,
+  variant = 'modal',
 }) => {
   const [mode, setMode] = useState<'register' | 'login'>('register');
   const [displayName, setDisplayName] = useState('');
@@ -48,6 +61,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [selectedCountry, setSelectedCountry] = useState(COUNTRIES[0]);
+  const [accountCurrency, setAccountCurrency] = useState<CurrencyCode>(() => defaultCurrencyFor(COUNTRIES[0].code));
   const [ageChecked, setAgeChecked] = useState(true);
 
   const [isLoading, setIsLoading] = useState(false);
@@ -87,7 +101,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error('You must verify you are 18 years of age or older.');
         }
 
-        const fullPhone = phone ? `${selectedCountry.dial}${phone.replace(/^0+/, '')}` : undefined;
+        // Accept a local number (leading 0 dropped) or a full international number starting with '+'
+        const cleanedPhone = phone.trim().replace(/[\s()-]/g, '');
+        const fullPhone = cleanedPhone
+          ? cleanedPhone.startsWith('+')
+            ? cleanedPhone
+            : `${selectedCountry.dial}${cleanedPhone.replace(/^0+/, '')}`
+          : undefined;
 
         const res = await fetch('/api/auth/register', {
           method: 'POST',
@@ -102,7 +122,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             phone: fullPhone,
             password,
             country: selectedCountry.code,
-            currency: selectedCountry.currency,
+            currency: accountCurrency,
             ageVerified: ageChecked,
           }),
         });
@@ -112,6 +132,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error(data.error || 'Failed to create account');
         }
 
+        setPassword('');
         onAuthSuccess(data.user, data.token);
         if (onClose) onClose();
       } else {
@@ -133,6 +154,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error(data.error || 'Invalid credentials');
         }
 
+        setPassword('');
         onAuthSuccess(data.user, data.token);
         if (onClose) onClose();
       }
@@ -161,6 +183,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       });
       const data = await res.json();
       if (res.ok) {
+        setPassword('');
         onAuthSuccess(data.user, data.token);
         if (onClose) onClose();
       } else {
@@ -174,7 +197,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto">
+    <div
+      className={
+        variant === 'page'
+          ? 'min-h-screen flex items-center justify-center p-4 bg-[#05070a]'
+          : 'fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto'
+      }
+    >
       <div className="bg-zinc-900 border border-zinc-700/80 rounded-3xl w-full max-w-md p-6 sm:p-7 shadow-2xl text-zinc-100 relative">
         {canDismiss && onClose && (
           <button
@@ -302,7 +331,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     value={selectedCountry.code}
                     onChange={(e) => {
                       const found = COUNTRIES.find((c) => c.code === e.target.value);
-                      if (found) setSelectedCountry(found);
+                      if (found) {
+                        setSelectedCountry(found);
+                        setAccountCurrency(defaultCurrencyFor(found.code));
+                      }
                     }}
                     className="w-full py-2.5 bg-transparent text-zinc-200 outline-none text-xs"
                   >
@@ -330,6 +362,31 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
               <p className="text-[10px] text-zinc-500 mt-1">
                 Used for instant MTN MoMo & Orange Money (OM) deposits and payouts.
+              </p>
+            </div>
+          )}
+
+          {mode === 'register' && (
+            <div>
+              <label className="block text-zinc-400 font-semibold mb-1">Account Currency</label>
+              <div className="grid grid-cols-2 gap-2">
+                {SUPPORTED_CURRENCIES.map((code) => (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => setAccountCurrency(code)}
+                    className={`py-2.5 rounded-xl border text-xs font-bold transition ${
+                      accountCurrency === code
+                        ? 'border-red-500 bg-red-500/10 text-red-300'
+                        : 'border-zinc-700/80 bg-zinc-950 text-zinc-400 hover:border-zinc-600'
+                    }`}
+                  >
+                    {code === 'XAF' ? 'XAF (FCFA)' : 'USD ($)'}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[10px] text-zinc-500 mt-1">
+                You bet, deposit and withdraw in this currency. You can change it later from the Cashier.
               </p>
             </div>
           )}
@@ -380,7 +437,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             ) : mode === 'register' ? (
               <>
                 <ShieldCheck className="w-4 h-4" />
-                <span>Create Account & Claim $1,000 Demo</span>
+                <span>Create Account & Claim {formatMoney(currencyConfig(accountCurrency).initialDemo, accountCurrency)} Demo</span>
               </>
             ) : (
               <>

@@ -11,14 +11,27 @@ import {
   getFlightDurationSeconds,
   getMultiplierAtTime,
 } from './src/lib/provably-fair.ts';
+import {
+  SUPPORTED_CURRENCIES,
+  convertMinor,
+  currencyConfig,
+  formatMoney,
+  normalizeCurrency,
+  type CurrencyCode,
+} from './src/lib/currency.ts';
 import type {
   AdminCrashControl,
   AdminPaymentLimits,
   BetDoc,
+  CollectionAccount,
+  DepositRequest,
   LedgerEntryDoc,
+  ManualDepositMethod,
   RoundDoc,
   RoundSecretDoc,
   UserProfile,
+  WithdrawalRequest,
+  WithdrawalSettings,
 } from './src/types/game.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -51,6 +64,14 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Zod 4's error.message is a JSON dump of every issue; surface the first human-readable one.
+function zodErrorMessage(error: z.ZodError, fallback = 'Invalid request data.'): string {
+  const issue = error.issues[0];
+  if (!issue) return fallback;
+  const field = issue.path.length > 0 ? `${issue.path.join('.')}: ` : '';
+  return issue.message ? `${field}${issue.message}` : fallback;
+}
 
 function cleanEnvVal(val?: string): string {
   if (!val) return '';
@@ -258,14 +279,28 @@ function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
+// Player sessions and admin sessions are separate: different cookies, different lifetimes,
+// and the scope is signed into the token so a player token can never reach admin APIs.
+type SessionScope = 'player' | 'admin';
+
 interface SessionRecord {
   uid: string;
   expiresAt: number;
+  scope: SessionScope;
 }
 
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 const SESSION_COOKIE_NAME = 'aviator_session';
+const ADMIN_SESSION_TTL_SECONDS = 8 * 60 * 60; // 8 hours
+const ADMIN_SESSION_TTL_MS = ADMIN_SESSION_TTL_SECONDS * 1000;
+const ADMIN_SESSION_COOKIE_NAME = 'aviator_admin_session';
+const ADMIN_COOKIE_PATH = '/api/admin'; // admin cookie is only ever sent to admin APIs
+
+const COOKIE_CONFIG: Record<SessionScope, { name: string; path: string; maxAge: number }> = {
+  player: { name: SESSION_COOKIE_NAME, path: '/', maxAge: SESSION_TTL_SECONDS },
+  admin: { name: ADMIN_SESSION_COOKIE_NAME, path: ADMIN_COOKIE_PATH, maxAge: ADMIN_SESSION_TTL_SECONDS },
+};
 const LOCAL_DATA_DIR = path.resolve(__dirname, '.data');
 const LOCAL_STORE_PATH = path.resolve(LOCAL_DATA_DIR, 'local-store.json');
 const USE_LOCAL_DISK = !HAS_KV && !process.env.VERCEL;
@@ -295,6 +330,11 @@ interface LocalStoreSnapshot {
   crashControl?: AdminCrashControl;
   manualRoundOverrides?: PersistedRoundOverride[];
   paymentLimits?: AdminPaymentLimits;
+  stats?: PlatformStats;
+  deposits?: DepositRequest[];
+  collectionAccounts?: CollectionAccount[];
+  withdrawals?: WithdrawalRequest[];
+  withdrawalSettings?: WithdrawalSettings;
 }
 
 function parseCookies(cookieHeader?: string): Record<string, string> {
@@ -323,11 +363,12 @@ function isHttpsRequest(req: Request): boolean {
   return false;
 }
 
-function setSessionCookie(req: Request, res: Response, token: string): void {
+function setSessionCookie(req: Request, res: Response, token: string, scope: SessionScope = 'player'): void {
+  const cfg = COOKIE_CONFIG[scope];
   const attrs = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    'Path=/',
-    `Max-Age=${SESSION_TTL_SECONDS}`,
+    `${cfg.name}=${encodeURIComponent(token)}`,
+    `Path=${cfg.path}`,
+    `Max-Age=${cfg.maxAge}`,
     'HttpOnly',
   ];
   if (isHttpsRequest(req)) {
@@ -338,10 +379,11 @@ function setSessionCookie(req: Request, res: Response, token: string): void {
   res.setHeader('Set-Cookie', attrs.join('; '));
 }
 
-function clearSessionCookie(req: Request, res: Response): void {
+function clearSessionCookie(req: Request, res: Response, scope: SessionScope = 'player'): void {
+  const cfg = COOKIE_CONFIG[scope];
   const attrs = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
+    `${cfg.name}=`,
+    `Path=${cfg.path}`,
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
     'HttpOnly',
@@ -387,9 +429,9 @@ async function getSessionSecret(): Promise<string> {
 const sessions = new Map<string, SessionRecord>();
 const revokedTokens = new Set<string>();
 
-async function signSessionToken(uid: string, expiresAt: number): Promise<string> {
+async function signSessionToken(uid: string, expiresAt: number, scope: SessionScope): Promise<string> {
   const secret = await getSessionSecret();
-  const payload = Buffer.from(JSON.stringify({ uid, exp: expiresAt }), 'utf8').toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ uid, exp: expiresAt, scope }), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
@@ -414,16 +456,18 @@ async function verifySignedSessionToken(token: string): Promise<SessionRecord | 
       return null;
     }
     if (parsed.exp < Date.now()) return null;
-    return { uid: parsed.uid, expiresAt: parsed.exp };
+    // Tokens issued before scopes existed carry no scope and are treated as player tokens
+    const scope: SessionScope = parsed.scope === 'admin' ? 'admin' : 'player';
+    return { uid: parsed.uid, expiresAt: parsed.exp, scope };
   } catch {
     return null;
   }
 }
 
-async function createSession(uid: string): Promise<string> {
-  const expiresAt = Date.now() + SESSION_TTL_MS;
-  const token = await signSessionToken(uid, expiresAt);
-  sessions.set(token, { uid, expiresAt });
+async function createSession(uid: string, scope: SessionScope = 'player'): Promise<string> {
+  const expiresAt = Date.now() + (scope === 'admin' ? ADMIN_SESSION_TTL_MS : SESSION_TTL_MS);
+  const token = await signSessionToken(uid, expiresAt, scope);
+  sessions.set(token, { uid, expiresAt, scope });
   return token;
 }
 
@@ -461,6 +505,244 @@ interface AuthenticatedRequest extends Request {
 const users = new Map<string, UserProfile>();
 const userCredentials = new Map<string, { uid?: string; passwordHash: string }>();
 const payments: import('./src/types/game.ts').PaymentTransaction[] = [];
+
+/* ---------- Manual mobile-money deposits ----------
+   The player sends money to the operator's number, enters the transaction ID, and is credited
+   at once (playable, not withdrawable). An admin then approves, corrects or rejects it; the
+   balance moves by (approved - claimed), never below zero. */
+const depositRequests = new Map<string, DepositRequest>();
+let collectionAccounts: CollectionAccount[] = [];
+let collectionAccountsSyncedAt = 0;
+const MANUAL_DEPOSIT_METHODS: ManualDepositMethod[] = ['momo', 'om'];
+const DEPOSIT_METHOD_LABEL: Record<ManualDepositMethod, string> = { momo: 'MTN MoMo', om: 'Orange Money' };
+
+function sanitizeCollectionAccounts(list: unknown): CollectionAccount[] {
+  if (!Array.isArray(list)) return [];
+  const out: CollectionAccount[] = [];
+  for (const method of MANUAL_DEPOSIT_METHODS) {
+    const a = list.find(x => x && typeof x === 'object' && (x as CollectionAccount).method === method) as
+      | CollectionAccount
+      | undefined;
+    if (!a) continue;
+    out.push({
+      method,
+      number: String(a.number || '').trim().slice(0, 30),
+      accountName: String(a.accountName || '').trim().slice(0, 60),
+      enabled: Boolean(a.enabled),
+    });
+  }
+  return out;
+}
+
+async function syncCollectionAccounts(forceFresh = false): Promise<void> {
+  if (!HAS_KV) return;
+  if (!forceFresh && Date.now() - collectionAccountsSyncedAt < 3000) return;
+  collectionAccountsSyncedAt = Date.now();
+  const remote = await kvGetJson<CollectionAccount[]>('aviator:admin:collection_accounts');
+  if (remote) collectionAccounts = sanitizeCollectionAccounts(remote);
+}
+
+function activeCollectionAccount(method: ManualDepositMethod): CollectionAccount | undefined {
+  return collectionAccounts.find(a => a.method === method && a.enabled && a.number && a.accountName);
+}
+
+/** Transaction IDs are compared case- and space-insensitively. */
+function normalizeTransactionRef(raw: string): string {
+  return raw.trim().toUpperCase().replace(/\s+/g, '');
+}
+
+async function saveDepositRequest(d: DepositRequest): Promise<void> {
+  depositRequests.set(d.id, d);
+  if (HAS_KV) {
+    await kvSetJson(`aviator:deposit:${d.id}`, d);
+    if (d.status === 'pending') await kvCmd('SADD', 'aviator:deposits:pending', d.id);
+    else await kvCmd('SREM', 'aviator:deposits:pending', d.id);
+  } else {
+    persistLocalStore();
+  }
+}
+
+async function loadDepositRequest(id: string): Promise<DepositRequest | null> {
+  if (HAS_KV) {
+    const remote = await kvGetJson<DepositRequest>(`aviator:deposit:${id}`);
+    if (remote) depositRequests.set(id, remote);
+    return remote;
+  }
+  return depositRequests.get(id) || null;
+}
+
+async function loadDepositsByIds(ids: string[]): Promise<DepositRequest[]> {
+  if (ids.length === 0) return [];
+  if (!HAS_KV) return ids.map(id => depositRequests.get(id)).filter((d): d is DepositRequest => Boolean(d));
+  const raw = (await kvCmd<(string | null)[]>('MGET', ...ids.map(id => `aviator:deposit:${id}`))) || [];
+  const out: DepositRequest[] = [];
+  for (const r of raw) {
+    if (!r) continue;
+    try {
+      out.push(JSON.parse(r) as DepositRequest);
+    } catch {
+      // skip corrupt record
+    }
+  }
+  return out;
+}
+
+const byNewest = (a: DepositRequest, b: DepositRequest) => b.createdAt.localeCompare(a.createdAt);
+
+async function loadPendingDeposits(): Promise<DepositRequest[]> {
+  if (!HAS_KV) return Array.from(depositRequests.values()).filter(d => d.status === 'pending').sort(byNewest);
+  const ids = (await kvCmd<string[]>('SMEMBERS', 'aviator:deposits:pending')) || [];
+  return (await loadDepositsByIds(ids)).filter(d => d.status === 'pending').sort(byNewest);
+}
+
+async function loadRecentReviewedDeposits(limit = 25): Promise<DepositRequest[]> {
+  if (!HAS_KV) {
+    return Array.from(depositRequests.values()).filter(d => d.status !== 'pending').sort(byNewest).slice(0, limit);
+  }
+  const ids = (await kvCmd<string[]>('LRANGE', 'aviator:deposits:recent', 0, 199)) || [];
+  return (await loadDepositsByIds(ids)).filter(d => d.status !== 'pending').sort(byNewest).slice(0, limit);
+}
+
+async function loadUserDeposits(uid: string, limit = 10): Promise<DepositRequest[]> {
+  if (!HAS_KV) {
+    return Array.from(depositRequests.values()).filter(d => d.userId === uid).sort(byNewest).slice(0, limit);
+  }
+  const ids = (await kvCmd<string[]>('LRANGE', `aviator:user_deposits:${uid}`, 0, limit - 1)) || [];
+  return (await loadDepositsByIds(ids)).sort(byNewest);
+}
+
+/** Reserves a transaction ID for one deposit forever. False if it was already used. */
+async function claimTransactionRef(method: ManualDepositMethod, ref: string, depositId: string): Promise<boolean> {
+  if (HAS_KV) {
+    const res = await kvCmd<string>('SET', `aviator:deposit_ref:${method}:${ref}`, depositId, 'NX');
+    return res === 'OK';
+  }
+  for (const d of depositRequests.values()) {
+    if (d.method === method && d.transactionRef === ref) return false;
+  }
+  return true;
+}
+
+const depositReviewLocks = new Set<string>();
+async function acquireDepositReviewLock(id: string): Promise<boolean> {
+  if (depositReviewLocks.has(id)) return false;
+  if (HAS_KV) {
+    const res = await kvCmd<string>('SET', `aviator:deposit_lock:${id}`, '1', 'NX', 'EX', 30);
+    if (res !== 'OK') return false;
+  }
+  depositReviewLocks.add(id);
+  return true;
+}
+async function releaseDepositReviewLock(id: string): Promise<void> {
+  depositReviewLocks.delete(id);
+  if (HAS_KV) await kvCmd('DEL', `aviator:deposit_lock:${id}`);
+}
+
+/* ---------- Manual mobile-money withdrawals ----------
+   The amount leaves the wallet at request time and sits "in transit" (it cannot be bet).
+   The admin sends the money and marks it paid, or rejects it and it returns to the wallet. */
+const withdrawalRequests = new Map<string, WithdrawalRequest>();
+let withdrawalSettings: WithdrawalSettings = { processingTime: 'within 24 hours' };
+let withdrawalSettingsSyncedAt = 0;
+
+async function syncWithdrawalSettings(forceFresh = false): Promise<void> {
+  if (!HAS_KV) return;
+  if (!forceFresh && Date.now() - withdrawalSettingsSyncedAt < 3000) return;
+  withdrawalSettingsSyncedAt = Date.now();
+  const remote = await kvGetJson<WithdrawalSettings>('aviator:admin:withdrawal_settings');
+  if (remote?.processingTime) withdrawalSettings = { processingTime: remote.processingTime };
+}
+
+async function saveWithdrawalRequest(w: WithdrawalRequest): Promise<void> {
+  withdrawalRequests.set(w.id, w);
+  if (HAS_KV) {
+    await kvSetJson(`aviator:withdrawal:${w.id}`, w);
+    if (w.status === 'pending') await kvCmd('SADD', 'aviator:withdrawals:pending', w.id);
+    else await kvCmd('SREM', 'aviator:withdrawals:pending', w.id);
+  } else {
+    persistLocalStore();
+  }
+}
+
+async function loadWithdrawalRequest(id: string): Promise<WithdrawalRequest | null> {
+  if (HAS_KV) {
+    const remote = await kvGetJson<WithdrawalRequest>(`aviator:withdrawal:${id}`);
+    if (remote) withdrawalRequests.set(id, remote);
+    return remote;
+  }
+  return withdrawalRequests.get(id) || null;
+}
+
+async function loadWithdrawalsByIds(ids: string[]): Promise<WithdrawalRequest[]> {
+  if (ids.length === 0) return [];
+  if (!HAS_KV) return ids.map(id => withdrawalRequests.get(id)).filter((w): w is WithdrawalRequest => Boolean(w));
+  const raw = (await kvCmd<(string | null)[]>('MGET', ...ids.map(id => `aviator:withdrawal:${id}`))) || [];
+  const out: WithdrawalRequest[] = [];
+  for (const r of raw) {
+    if (!r) continue;
+    try {
+      out.push(JSON.parse(r) as WithdrawalRequest);
+    } catch {
+      // skip corrupt record
+    }
+  }
+  return out;
+}
+
+const wNewest = (a: WithdrawalRequest, b: WithdrawalRequest) => b.createdAt.localeCompare(a.createdAt);
+
+async function loadPendingWithdrawals(): Promise<WithdrawalRequest[]> {
+  if (!HAS_KV) return Array.from(withdrawalRequests.values()).filter(w => w.status === 'pending').sort(wNewest);
+  const ids = (await kvCmd<string[]>('SMEMBERS', 'aviator:withdrawals:pending')) || [];
+  return (await loadWithdrawalsByIds(ids)).filter(w => w.status === 'pending').sort(wNewest);
+}
+
+async function loadRecentReviewedWithdrawals(limit = 25): Promise<WithdrawalRequest[]> {
+  if (!HAS_KV) {
+    return Array.from(withdrawalRequests.values()).filter(w => w.status !== 'pending').sort(wNewest).slice(0, limit);
+  }
+  const ids = (await kvCmd<string[]>('LRANGE', 'aviator:withdrawals:recent', 0, 199)) || [];
+  return (await loadWithdrawalsByIds(ids)).filter(w => w.status !== 'pending').sort(wNewest).slice(0, limit);
+}
+
+async function loadUserWithdrawals(uid: string, limit = 10): Promise<WithdrawalRequest[]> {
+  if (!HAS_KV) {
+    return Array.from(withdrawalRequests.values()).filter(w => w.userId === uid).sort(wNewest).slice(0, limit);
+  }
+  const ids = (await kvCmd<string[]>('LRANGE', `aviator:user_withdrawals:${uid}`, 0, limit - 1)) || [];
+  return (await loadWithdrawalsByIds(ids)).sort(wNewest);
+}
+
+/**
+ * The player's last deposit, as finally confirmed: the newest real deposit in their account
+ * currency plus any admin correction to it. Rejected deposits (confirmed 0) are skipped.
+ * Returns 0 when the player has never deposited.
+ */
+async function lastConfirmedDepositAmount(uid: string, currency: CurrencyCode): Promise<number> {
+  const entries = (await loadUserLedgerEntriesMerged(uid)).filter(
+    e => !e.isDemo && normalizeCurrency(e.currency) === currency
+  );
+  const corrections = new Map<string, number>();
+  for (const e of entries) {
+    if (e.type === 'adjustment' && typeof e.depositCorrection === 'number' && e.refId.startsWith('depadj_')) {
+      const depRef = e.refId.slice('depadj_'.length);
+      corrections.set(depRef, (corrections.get(depRef) || 0) + e.depositCorrection);
+    }
+  }
+  const deposits = entries
+    .filter(e => e.type === 'deposit')
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  for (const d of deposits) {
+    const confirmed = d.amount + (corrections.get(d.refId) || 0);
+    if (confirmed > 0) return confirmed;
+  }
+  return 0;
+}
+
+/** Smallest allowed withdrawal: the currency minimum, and at least twice the last deposit. */
+function minimumWithdrawal(currency: CurrencyCode, lastDeposit: number): number {
+  return Math.max(currencyConfig(currency).minWithdraw, 2 * lastDeposit);
+}
 const ledger: LedgerEntryDoc[] = [];
 const rounds = new Map<string, RoundDoc>();
 const roundSecrets = new Map<string, RoundSecretDoc>();
@@ -476,23 +758,43 @@ let crashControl: AdminCrashControl = {
   updatedAt: new Date(0).toISOString(),
 };
 let paymentLimits: AdminPaymentLimits = {
-  dailyDepositLimitCents: 100000, // $1,000.00 default
-  dailyWithdrawLimitCents: 50000, // $500.00 default
+  dailyDepositLimitCents: currencyConfig('USD').defaultDailyDeposit, // $1,000.00
+  dailyWithdrawLimitCents: currencyConfig('USD').defaultDailyWithdraw, // $500.00
+  xafDailyDepositLimit: currencyConfig('XAF').defaultDailyDeposit, // 600 000 FCFA
+  xafDailyWithdrawLimit: currencyConfig('XAF').defaultDailyWithdraw, // 300 000 FCFA
   updatedAt: new Date(0).toISOString(),
 };
 let lastKvPaymentLimitsSyncAt = 0;
 let localRoundsStateUpdatedAt = 0;
 let lastKvRoundsSyncAt = 0;
 
+function userCurrency(user: Pick<UserProfile, 'currency'>): CurrencyCode {
+  return normalizeCurrency(user.currency);
+}
+
+/** Admin global daily limits for a currency, in that currency's minor units. */
+function globalLimitsFor(currency: CurrencyCode): { deposit: number; withdraw: number } {
+  if (currency === 'XAF') {
+    return {
+      deposit: paymentLimits.xafDailyDepositLimit ?? currencyConfig('XAF').defaultDailyDeposit,
+      withdraw: paymentLimits.xafDailyWithdrawLimit ?? currencyConfig('XAF').defaultDailyWithdraw,
+    };
+  }
+  return { deposit: paymentLimits.dailyDepositLimitCents, withdraw: paymentLimits.dailyWithdrawLimitCents };
+}
+
 function resolveUserWithEffectiveLimits(user: UserProfile): UserProfile {
+  const currency = userCurrency(user);
+  const global = globalLimitsFor(currency);
   const dailyDepositLimit = user.hasCustomPaymentLimits
-    ? user.dailyDepositLimit ?? paymentLimits.dailyDepositLimitCents
-    : paymentLimits.dailyDepositLimitCents;
+    ? user.dailyDepositLimit ?? global.deposit
+    : global.deposit;
   const dailyWithdrawLimit = user.hasCustomPaymentLimits
-    ? user.dailyWithdrawLimit ?? paymentLimits.dailyWithdrawLimitCents
-    : paymentLimits.dailyWithdrawLimitCents;
+    ? user.dailyWithdrawLimit ?? global.withdraw
+    : global.withdraw;
   return {
     ...user,
+    currency, // legacy values such as 'GHS' were always played in USD
     dailyDepositLimit,
     dailyWithdrawLimit,
     hasCustomPaymentLimits: Boolean(user.hasCustomPaymentLimits),
@@ -519,7 +821,7 @@ async function syncPaymentLimitsWithKv(forceFresh = false): Promise<void> {
       typeof remote.dailyDepositLimitCents === 'number' &&
       typeof remote.dailyWithdrawLimitCents === 'number'
     ) {
-      paymentLimits = remote;
+      paymentLimits = { ...paymentLimits, ...remote };
     }
   } catch {
     // Fallback to in-memory limits
@@ -527,37 +829,60 @@ async function syncPaymentLimitsWithKv(forceFresh = false): Promise<void> {
 }
 
 async function getTodayTransferTotals(
-  uid: string
+  uid: string,
+  currency: CurrencyCode
 ): Promise<{ depositedTodayCents: number; withdrawnTodayCents: number }> {
   const now = new Date();
   const todayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const byId = new Map<string, LedgerEntryDoc>();
 
+  let depositedTodayCents = 0;
+  let withdrawnTodayCents = 0;
+  for (const entry of await loadUserLedgerEntriesMerged(uid)) {
+    if (entry.isDemo) continue;
+    if (normalizeCurrency(entry.currency) !== currency) continue; // limits are per account currency
+    const createdMs = new Date(entry.createdAt).getTime();
+    if (!Number.isFinite(createdMs) || createdMs < todayStartMs) continue;
+    if (entry.type === 'deposit') {
+      depositedTodayCents += Math.abs(entry.amount);
+    } else if (entry.type === 'adjustment' && typeof entry.depositCorrection === 'number') {
+      depositedTodayCents += entry.depositCorrection; // admin lowered/rejected a claimed deposit
+    } else if (entry.type === 'withdrawal') {
+      withdrawnTodayCents += Math.abs(entry.amount);
+    } else if (entry.type === 'adjustment' && typeof entry.withdrawalReversal === 'number') {
+      withdrawnTodayCents -= entry.withdrawalReversal; // rejected withdrawal returned to the wallet
+    }
+  }
+  return { depositedTodayCents, withdrawnTodayCents };
+}
+
+async function loadUserLedgerEntriesMerged(uid: string): Promise<LedgerEntryDoc[]> {
+  const byId = new Map<string, LedgerEntryDoc>();
   for (const entry of ledger) {
     if (entry.userId === uid) byId.set(entry.id, entry);
   }
   if (HAS_KV) {
     const kvEntries = (await kvGetJson<LedgerEntryDoc[]>(`aviator:ledger:${uid}`)) || [];
     for (const entry of kvEntries) {
-      if (entry?.id && !byId.has(entry.id)) {
-        byId.set(entry.id, entry);
-      }
+      if (entry?.id && !byId.has(entry.id)) byId.set(entry.id, entry);
     }
   }
+  return Array.from(byId.values());
+}
 
-  let depositedTodayCents = 0;
-  let withdrawnTodayCents = 0;
-  for (const entry of byId.values()) {
+// Net real-money loss since UTC midnight: stakes placed minus payouts received (never negative).
+async function getTodayRealNetLossCents(uid: string, currency: CurrencyCode): Promise<number> {
+  const now = new Date();
+  const todayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  let net = 0;
+  for (const entry of await loadUserLedgerEntriesMerged(uid)) {
     if (entry.isDemo) continue;
+    if (normalizeCurrency(entry.currency) !== currency) continue;
+    if (entry.type !== 'bet' && entry.type !== 'payout' && entry.type !== 'refund') continue;
     const createdMs = new Date(entry.createdAt).getTime();
     if (!Number.isFinite(createdMs) || createdMs < todayStartMs) continue;
-    if (entry.type === 'deposit') {
-      depositedTodayCents += Math.abs(entry.amount);
-    } else if (entry.type === 'withdrawal') {
-      withdrawnTodayCents += Math.abs(entry.amount);
-    }
+    net += entry.amount; // bets are negative, payouts/refunds positive
   }
-  return { depositedTodayCents, withdrawnTodayCents };
+  return Math.max(0, -net);
 }
 
 function collectPersistableRounds(): PersistedRoundOverride[] {
@@ -629,6 +954,24 @@ function persistLocalStore(): void {
       crashControl,
       manualRoundOverrides: manualOverrides,
       paymentLimits,
+      ...(localStats ? { stats: localStats } : {}),
+      // Pending deposits are always kept; reviewed ones only the most recent 500
+      deposits: [
+        ...Array.from(depositRequests.values()).filter(d => d.status === 'pending'),
+        ...Array.from(depositRequests.values())
+          .filter(d => d.status !== 'pending')
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+          .slice(-500),
+      ],
+      collectionAccounts,
+      withdrawals: [
+        ...Array.from(withdrawalRequests.values()).filter(w => w.status === 'pending'),
+        ...Array.from(withdrawalRequests.values())
+          .filter(w => w.status !== 'pending')
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+          .slice(-500),
+      ],
+      withdrawalSettings,
     };
     fs.writeFileSync(LOCAL_STORE_PATH, JSON.stringify(snapshot), 'utf8');
   } catch {
@@ -699,12 +1042,38 @@ function hydrateLocalStore(): void {
       typeof parsed.paymentLimits.dailyDepositLimitCents === 'number' &&
       typeof parsed.paymentLimits.dailyWithdrawLimitCents === 'number'
     ) {
+      const p = parsed.paymentLimits;
       paymentLimits = {
-        dailyDepositLimitCents: Math.max(0, Math.round(parsed.paymentLimits.dailyDepositLimitCents)),
-        dailyWithdrawLimitCents: Math.max(0, Math.round(parsed.paymentLimits.dailyWithdrawLimitCents)),
-        updatedBy: parsed.paymentLimits.updatedBy,
+        dailyDepositLimitCents: Math.max(0, Math.round(p.dailyDepositLimitCents)),
+        dailyWithdrawLimitCents: Math.max(0, Math.round(p.dailyWithdrawLimitCents)),
+        xafDailyDepositLimit:
+          typeof p.xafDailyDepositLimit === 'number' ? Math.max(0, Math.round(p.xafDailyDepositLimit)) : paymentLimits.xafDailyDepositLimit,
+        xafDailyWithdrawLimit:
+          typeof p.xafDailyWithdrawLimit === 'number' ? Math.max(0, Math.round(p.xafDailyWithdrawLimit)) : paymentLimits.xafDailyWithdrawLimit,
+        updatedBy: p.updatedBy,
         updatedAt: parsed.paymentLimits.updatedAt || new Date().toISOString(),
       };
+    }
+    if (Array.isArray(parsed.deposits)) {
+      for (const d of parsed.deposits) {
+        if (d?.id) depositRequests.set(d.id, d);
+      }
+    }
+    if (Array.isArray(parsed.collectionAccounts)) {
+      collectionAccounts = sanitizeCollectionAccounts(parsed.collectionAccounts);
+    }
+    if (Array.isArray(parsed.withdrawals)) {
+      for (const w of parsed.withdrawals) {
+        if (w?.id) withdrawalRequests.set(w.id, w);
+      }
+    }
+    if (parsed.withdrawalSettings?.processingTime) {
+      withdrawalSettings = { processingTime: String(parsed.withdrawalSettings.processingTime).slice(0, 80) };
+    }
+    if (parsed.stats && typeof parsed.stats.trackingSince === 'string') {
+      const s = { trackingSince: parsed.stats.trackingSince } as PlatformStats;
+      for (const f of STAT_FIELDS) s[f] = Number(parsed.stats[f]) || 0;
+      localStats = s;
     }
   } catch {
     // Ignore corrupted local snapshot
@@ -795,20 +1164,182 @@ async function saveUserRecord(user: UserProfile, passwordHash?: string): Promise
   }
 }
 
-async function loadAllKnownUsers(): Promise<UserProfile[]> {
+async function scanKvKeys(pattern: string): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor = '0';
+  let guard = 0;
+  do {
+    const result = await kvCmd<[string, string[]]>('SCAN', cursor, 'MATCH', pattern, 'COUNT', 1000);
+    if (!result) break;
+    cursor = String(result[0]);
+    keys.push(...result[1]);
+  } while (cursor !== '0' && ++guard < 100);
+  return keys;
+}
+
+// Every stored account, read fresh from the database (not the in-memory cache, not the
+// users index, which can miss accounts). Short cache so the 1.2s admin poll stays cheap.
+let allUsersCache: { at: number; users: UserProfile[] } | null = null;
+async function loadAllKnownUsers(forceFresh = false): Promise<UserProfile[]> {
   if (HAS_KV) {
-    const idxList = (await kvGetJson<string[]>('aviator:users:index')) || [];
-    const uidSet = new Set<string>([...idxList, ...Array.from(users.keys()), DEFAULT_DEMO_USER_ID]);
-    if (ENV_ADMIN_EMAIL) uidSet.add(DEFAULT_ENV_ADMIN_USER_ID);
-    await Promise.all(
-      Array.from(uidSet).map(async uid => {
-        if (!users.has(uid)) {
-          await loadUserById(uid);
+    if (!forceFresh && allUsersCache && Date.now() - allUsersCache.at < 3000) {
+      return allUsersCache.users.map(resolveUserWithEffectiveLimits);
+    }
+    const keys = (await scanKvKeys('aviator:user:*')).filter(k => /^aviator:user:[^:]+$/.test(k));
+    const fresh: UserProfile[] = [];
+    for (let i = 0; i < keys.length; i += 100) {
+      const chunk = keys.slice(i, i + 100);
+      const values = (await kvCmd<(string | null)[]>('MGET', ...chunk)) || [];
+      for (const raw of values) {
+        if (!raw) continue;
+        try {
+          const u = JSON.parse(raw) as UserProfile;
+          if (!u?.uid) continue;
+          if (isAdminEmail(u.email)) u.role = 'admin';
+          users.set(u.uid, u);
+          fresh.push(u);
+        } catch {
+          // Skip malformed record
         }
-      })
-    );
+      }
+    }
+    allUsersCache = { at: Date.now(), users: fresh };
+    return fresh.map(resolveUserWithEffectiveLimits);
   }
   return Array.from(users.values()).map(resolveUserWithEffectiveLimits);
+}
+
+/* ----------------------------------------------------
+   PLATFORM STATS (persistent counters for the admin dashboard)
+   Real players only: simulated bots and the built-in demo account are excluded.
+---------------------------------------------------- */
+// Money totals are kept per currency (never summed across USD and XAF). USD keeps the original
+// field names so counters already stored stay valid; XAF uses the same names with an _XAF suffix.
+const MONEY_STAT_BASE = [
+  'realWageredCents',
+  'realPayoutCents',
+  'demoWageredCents',
+  'demoPayoutCents',
+  'realDepositsCents',
+  'realWithdrawalsCents',
+] as const;
+type MoneyStatBase = (typeof MONEY_STAT_BASE)[number];
+const STAT_FIELDS = [
+  'betsPlaced',
+  'realBetsPlaced',
+  ...MONEY_STAT_BASE,
+  ...MONEY_STAT_BASE.map(f => `${f}_XAF` as const),
+] as const;
+type StatField = (typeof STAT_FIELDS)[number];
+
+function moneyField(base: MoneyStatBase, currency: CurrencyCode): StatField {
+  return currency === 'XAF' ? (`${base}_XAF` as StatField) : base;
+}
+type PlatformStats = Record<StatField, number> & { trackingSince: string };
+const KV_STATS_KEY = 'aviator:stats';
+let localStats: PlatformStats | null = null;
+
+function isTrackedPlayer(uid: string): boolean {
+  return !uid.startsWith('bot_') && uid !== DEFAULT_DEMO_USER_ID;
+}
+
+function emptyStats(): PlatformStats {
+  const s = { trackingSince: new Date().toISOString() } as PlatformStats;
+  for (const f of STAT_FIELDS) s[f] = 0;
+  return s;
+}
+
+/** Stat changes caused by one ledger entry (legacy entries without a currency are USD). */
+function ledgerStatDeltas(e: LedgerEntryDoc): Partial<Record<StatField, number>> {
+  const c = normalizeCurrency(e.currency);
+  if (e.type === 'bet') {
+    return e.isDemo
+      ? { betsPlaced: 1, [moneyField('demoWageredCents', c)]: -e.amount }
+      : { betsPlaced: 1, realBetsPlaced: 1, [moneyField('realWageredCents', c)]: -e.amount };
+  }
+  if (e.type === 'payout') {
+    return { [moneyField(e.isDemo ? 'demoPayoutCents' : 'realPayoutCents', c)]: e.amount };
+  }
+  if (e.type === 'deposit' && !e.isDemo) return { [moneyField('realDepositsCents', c)]: e.amount };
+  if (e.type === 'adjustment' && !e.isDemo && typeof e.depositCorrection === 'number') {
+    return { [moneyField('realDepositsCents', c)]: e.depositCorrection };
+  }
+  if (e.type === 'adjustment' && !e.isDemo && typeof e.withdrawalReversal === 'number') {
+    return { [moneyField('realWithdrawalsCents', c)]: -e.withdrawalReversal };
+  }
+  if (e.type === 'withdrawal' && !e.isDemo) return { [moneyField('realWithdrawalsCents', c)]: -e.amount };
+  return {};
+}
+
+function statsFromLedger(entries: LedgerEntryDoc[]): PlatformStats {
+  const s = emptyStats();
+  let earliest = Infinity;
+  for (const e of entries) {
+    if (!isTrackedPlayer(e.userId)) continue;
+    const t = new Date(e.createdAt).getTime();
+    if (Number.isFinite(t) && t < earliest) earliest = t;
+    for (const [field, value] of Object.entries(ledgerStatDeltas(e)) as [StatField, number][]) {
+      s[field] += value;
+    }
+  }
+  if (Number.isFinite(earliest)) s.trackingSince = new Date(earliest).toISOString();
+  return s;
+}
+
+/** Record activity. Fire-and-forget so it never slows a bet or payout. */
+function recordStats(uid: string, deltas: Partial<Record<StatField, number>>): void {
+  if (!isTrackedPlayer(uid)) return;
+  const entries = Object.entries(deltas).filter(([, v]) => typeof v === 'number' && v !== 0) as [StatField, number][];
+  if (entries.length === 0) return;
+  if (HAS_KV) {
+    void Promise.all(entries.map(([f, v]) => kvCmd('HINCRBY', KV_STATS_KEY, f, Math.round(v))));
+  } else {
+    if (!localStats) {
+      // First use: the ledger already contains the entry being recorded, so derive and stop
+      localStats = statsFromLedger(ledger);
+    } else {
+      for (const [f, v] of entries) localStats[f] += Math.round(v);
+    }
+    persistLocalStore();
+  }
+}
+
+async function loadPlatformStats(): Promise<PlatformStats> {
+  if (!HAS_KV) {
+    if (!localStats) localStats = statsFromLedger(ledger);
+    return localStats;
+  }
+  const flat = (await kvCmd<string[]>('HGETALL', KV_STATS_KEY)) || [];
+  const map: Record<string, string> = {};
+  for (let i = 0; i + 1 < flat.length; i += 2) map[flat[i]] = flat[i + 1];
+  if (map.trackingSince) {
+    const s = { trackingSince: map.trackingSince } as PlatformStats;
+    for (const f of STAT_FIELDS) s[f] = Number(map[f] || 0);
+    return s;
+  }
+  // First run: back-fill once from every player's stored ledger (one instance wins the lock)
+  const gotLock = await kvCmd<string>('SET', `${KV_STATS_KEY}:backfill_lock`, '1', 'NX', 'EX', 60);
+  const allUsers = await loadAllKnownUsers(true);
+  const ledgerKeys = allUsers.filter(u => isTrackedPlayer(u.uid)).map(u => `aviator:ledger:${u.uid}`);
+  const entries: LedgerEntryDoc[] = [];
+  for (let i = 0; i < ledgerKeys.length; i += 100) {
+    const values = (await kvCmd<(string | null)[]>('MGET', ...ledgerKeys.slice(i, i + 100))) || [];
+    for (const raw of values) {
+      if (!raw) continue;
+      try {
+        entries.push(...(JSON.parse(raw) as LedgerEntryDoc[]));
+      } catch {
+        // Skip malformed ledger
+      }
+    }
+  }
+  const s = statsFromLedger(entries);
+  if (gotLock === 'OK') {
+    const args: (string | number)[] = ['HSET', KV_STATS_KEY, 'trackingSince', s.trackingSince];
+    for (const f of STAT_FIELDS) args.push(f, s[f]);
+    await kvCmd(...args);
+  }
+  return s;
 }
 
 async function findUserByIdentifier(identifier: string): Promise<{ user: UserProfile; passwordHash: string } | null> {
@@ -872,7 +1403,13 @@ async function findUserByIdentifier(identifier: string): Promise<{ user: UserPro
 }
 
 async function appendLedgerEntry(entry: LedgerEntryDoc): Promise<void> {
+  // Stamp the account currency so amounts are never misread after a currency switch
+  if (!entry.currency) {
+    entry.currency = normalizeCurrency(users.get(entry.userId)?.currency);
+  }
   ledger.push(entry);
+  // Every money movement passes through here, so this keeps admin stats exact
+  recordStats(entry.userId, ledgerStatDeltas(entry));
   if (HAS_KV) {
     const existing = (await kvGetJson<LedgerEntryDoc[]>(`aviator:ledger:${entry.userId}`)) || [];
     const updated = [entry, ...existing].slice(0, 100);
@@ -936,7 +1473,17 @@ async function loadUserRecentBets(uid: string): Promise<BetDoc[]> {
     .slice(0, 30);
 }
 
-async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+function createAuthMiddleware(scope: SessionScope) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) =>
+    authenticateRequest(scope, req, res, next);
+}
+
+async function authenticateRequest(
+  scope: SessionScope,
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
   try {
     const authHeader = req.headers.authorization;
     const bearerToken =
@@ -944,7 +1491,7 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
         ? authHeader.slice('Bearer '.length).trim()
         : null;
     const cookies = parseCookies(req.headers.cookie);
-    const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
+    const cookieToken = cookies[COOKIE_CONFIG[scope].name] || null;
     const token = bearerToken || cookieToken;
     const authenticatedViaCookie = !bearerToken && Boolean(cookieToken);
 
@@ -967,7 +1514,7 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     }
 
     if (await isTokenRevoked(token)) {
-      clearSessionCookie(req, res);
+      clearSessionCookie(req, res, scope);
       res.status(401).json({
         error: 'Session expired or invalid. Please sign in again.',
         code: 'SESSION_REVOKED',
@@ -978,7 +1525,7 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     const session = sessions.get(token) || (await verifySignedSessionToken(token));
     if (!session || session.expiresAt < Date.now()) {
       if (sessions.has(token)) sessions.delete(token);
-      clearSessionCookie(req, res);
+      clearSessionCookie(req, res, scope);
       const missingKv = Boolean(process.env.VERCEL && !HAS_KV);
       const missingSecretOnVercel = Boolean(process.env.VERCEL && !ENV_SESSION_SECRET && !HAS_KV);
       res.status(401).json({
@@ -990,10 +1537,21 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
       return;
     }
 
+    if (session.scope !== scope) {
+      res.status(scope === 'admin' ? 403 : 401).json({
+        error:
+          scope === 'admin'
+            ? 'Admin session required. Please sign in on the admin login page.'
+            : 'This session is not valid for player access. Please sign in again.',
+        code: scope === 'admin' ? 'ADMIN_SESSION_REQUIRED' : 'SESSION_INVALID',
+      });
+      return;
+    }
+
     const user = await loadUserById(session.uid);
     if (!user) {
       sessions.delete(token);
-      clearSessionCookie(req, res);
+      clearSessionCookie(req, res, scope);
       const missingKv = Boolean(process.env.VERCEL && !HAS_KV);
       const kvUnreachable = HAS_KV ? !(await kvPingOk()) : false;
       res.status(401).json({
@@ -1016,6 +1574,9 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     res.status(401).json({ error: 'Authentication verification failed.', code: 'AUTH_ERROR' });
   }
 }
+
+const requireAuth = createAuthMiddleware('player');
+const requireAdminAuth = createAuthMiddleware('admin');
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   if (!req.authUser || req.authUser.role !== 'admin') {
@@ -1132,7 +1693,7 @@ function buildEnvAdminAccount(): { user: UserProfile; passwordHash: string } {
     displayName: 'Flight Operator',
     country: 'GH',
     currency: 'USD',
-    balance: 5000,
+    balance: 0, // No unbacked real cash: admin accounts start empty (no deposit ledger entry exists)
     demoBalance: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
     isRealMoney: false,
     isVerified: true,
@@ -1497,6 +2058,7 @@ function seedBotBets(roundId: string) {
       autoCashout,
       status: 'placed',
       isDemo: true,
+      currency: 'USD',
       createdAt: new Date().toISOString(),
     });
   }
@@ -1553,7 +2115,7 @@ function syncRounds() {
             bet.autoCashout <= secret.crashPoint
           ) {
             // Auto cashout triggered!
-            const payout = Math.floor(bet.amount * bet.autoCashout);
+            const payout = Math.min(Math.floor(bet.amount * bet.autoCashout), currencyConfig(bet.currency).maxPayout);
             bet.status = 'cashed_out';
             bet.cashedOutMultiplier = bet.autoCashout;
             bet.payoutAmount = payout;
@@ -1602,7 +2164,7 @@ function syncRounds() {
         for (const bet of bets.values()) {
           if (bet.roundId === round.roundId && bet.status === 'placed') {
             if (secret && bet.autoCashout && bet.autoCashout <= secret.crashPoint) {
-              const payout = Math.floor(bet.amount * bet.autoCashout);
+              const payout = Math.min(Math.floor(bet.amount * bet.autoCashout), currencyConfig(bet.currency).maxPayout);
               bet.status = 'cashed_out';
               bet.cashedOutMultiplier = bet.autoCashout;
               bet.payoutAmount = payout;
@@ -1667,6 +2229,30 @@ function syncRounds() {
   if (createdWithManualControl) {
     void persistCrashAndRoundsState();
   }
+
+  pruneOldRounds();
+}
+
+// Keep memory bounded on long-running servers: retain the newest crashed rounds (enough for
+// history and audit views) and drop older rounds, their secrets, and their simulated bot bets.
+const MAX_RETAINED_CRASHED_ROUNDS = 200;
+function pruneOldRounds(): void {
+  if (rounds.size <= MAX_RETAINED_CRASHED_ROUNDS + 50) return;
+  const crashed = Array.from(rounds.values())
+    .filter(r => r.status === 'crashed')
+    .sort((a, b) => b.crashTime - a.crashTime);
+  const stale = crashed.slice(MAX_RETAINED_CRASHED_ROUNDS);
+  if (stale.length === 0) return;
+  const staleIds = new Set(stale.map(r => r.roundId));
+  for (const id of staleIds) {
+    rounds.delete(id);
+    roundSecrets.delete(id);
+  }
+  for (const [betId, bet] of bets) {
+    if (bet.userId.startsWith('bot_') && staleIds.has(bet.roundId)) {
+      bets.delete(betId);
+    }
+  }
 }
 
 // Background sync loop for persistent Node runtime (skipped in Vercel serverless)
@@ -1717,21 +2303,26 @@ app.get('/api/rounds/current', async (_req: Request, res: Response) => {
   }
 
   // Sanitize active round: do NOT leak crashPoint if not crashed!
+  // crashTime must also be hidden: crashTime - startTime reveals the crash multiplier.
+  const isActiveCrashed = active.status === 'crashed';
   const sanitizedActive: RoundDoc = {
     ...active,
-    crashPoint: active.status === 'crashed' ? active.crashPoint : undefined,
-    revealedSeed: active.status === 'crashed' ? active.revealedSeed : undefined,
+    crashTime: isActiveCrashed ? active.crashTime : 0,
+    crashPoint: isActiveCrashed ? active.crashPoint : undefined,
+    revealedSeed: isActiveCrashed ? active.revealedSeed : undefined,
   };
 
-  // Next scheduled rounds
+  // Next scheduled rounds: only public commitment data. Their opening times are derived
+  // from the current round's crashTime, so exposing them would leak the crash point.
   const nextRounds = allRounds
     .filter(r => r.bettingOpensAt > now)
     .sort((a, b) => a.bettingOpensAt - b.bettingOpensAt)
     .slice(0, 3)
     .map(r => ({
-      ...r,
-      crashPoint: undefined,
-      revealedSeed: undefined,
+      roundId: r.roundId,
+      nonce: r.nonce,
+      seedHash: r.seedHash,
+      status: r.status,
     }));
 
   // Past 30 crashed rounds with revealed seeds
@@ -1750,6 +2341,7 @@ app.get('/api/rounds/current', async (_req: Request, res: Response) => {
 
 // Public Round History with Provably Fair Details
 app.get('/api/rounds/history', (_req: Request, res: Response) => {
+  syncRounds();
   const history = Array.from(rounds.values())
     .filter(r => r.status === 'crashed')
     .sort((a, b) => b.crashTime - a.crashTime)
@@ -1779,6 +2371,7 @@ app.get('/api/bets/round/:roundId', async (req: Request, res: Response) => {
     cashedOutMultiplier: b.cashedOutMultiplier,
     payoutAmount: b.payoutAmount,
     isDemo: b.isDemo,
+    currency: normalizeCurrency(b.currency),
   }));
 
   res.json({ bets: roundBets });
@@ -1824,7 +2417,7 @@ app.post('/api/bets/place', requireAuth, async (req: AuthenticatedRequest, res: 
   syncRounds();
   const parseResult = PlaceBetSchema.safeParse(req.body);
   if (!parseResult.success) {
-    res.status(400).json({ error: parseResult.error.message });
+    res.status(400).json({ error: zodErrorMessage(parseResult.error) });
     return;
   }
 
@@ -1850,14 +2443,15 @@ app.post('/api/bets/place', requireAuth, async (req: AuthenticatedRequest, res: 
     return;
   }
 
-  // Rate limit
+  // Rate limit per panel, so both panels (e.g. Auto-Bet on each) can bet in the same instant
   const now = Date.now();
-  const lastBet = userLastBetTime.get(userId) || 0;
+  const rateKey = `${userId}:${panelIndex}`;
+  const lastBet = userLastBetTime.get(rateKey) || 0;
   if (now - lastBet < GAME_CONFIG.RATE_LIMIT_BET_MS) {
     res.status(429).json({ error: 'Bet rate limit exceeded. Please wait a moment.' });
     return;
   }
-  userLastBetTime.set(userId, now);
+  userLastBetTime.set(rateKey, now);
 
   if (user.selfExcludedUntil && new Date(user.selfExcludedUntil).getTime() > now) {
     res.status(403).json({ error: 'Account is under self-exclusion cooling-off period.' });
@@ -1865,9 +2459,11 @@ app.post('/api/bets/place', requireAuth, async (req: AuthenticatedRequest, res: 
   }
 
   // Check betting limits
-  if (amountCents < GAME_CONFIG.MIN_BET_CENTS || amountCents > GAME_CONFIG.MAX_BET_CENTS) {
+  const currency = userCurrency(user);
+  const cfg = currencyConfig(currency);
+  if (amountCents < cfg.minBet || amountCents > cfg.maxBet) {
     res.status(400).json({
-      error: `Bet amount must be between $${(GAME_CONFIG.MIN_BET_CENTS / 100).toFixed(2)} and $${(GAME_CONFIG.MAX_BET_CENTS / 100).toFixed(2)}`,
+      error: `Bet amount must be between ${formatMoney(cfg.minBet, currency)} and ${formatMoney(cfg.maxBet, currency)}.`,
     });
     return;
   }
@@ -1890,6 +2486,18 @@ app.post('/api/bets/place', requireAuth, async (req: AuthenticatedRequest, res: 
   if (currentBalance < amountCents) {
     res.status(400).json({ error: 'Insufficient balance to place bet.' });
     return;
+  }
+
+  // Enforce player-set daily loss limit on real-money play (worst case: this stake is lost)
+  if (!isDemo && typeof user.dailyLossLimit === 'number' && user.dailyLossLimit > 0) {
+    const netLossTodayCents = await getTodayRealNetLossCents(userId, currency);
+    if (netLossTodayCents + amountCents > user.dailyLossLimit) {
+      const remaining = Math.max(0, user.dailyLossLimit - netLossTodayCents);
+      res.status(400).json({
+        error: `This bet would exceed your daily loss limit of ${formatMoney(user.dailyLossLimit, currency)} (${formatMoney(remaining, currency)} left today).`,
+      });
+      return;
+    }
   }
 
   // Enforce single bet per panel per round
@@ -1938,6 +2546,7 @@ app.post('/api/bets/place', requireAuth, async (req: AuthenticatedRequest, res: 
     autoCashout,
     status: 'placed',
     isDemo,
+    currency,
     idempotencyKey,
     createdAt: new Date().toISOString(),
   };
@@ -1963,7 +2572,7 @@ app.post('/api/bets/cashout', requireAuth, async (req: AuthenticatedRequest, res
   syncRounds();
   const parseResult = CashoutSchema.safeParse(req.body);
   if (!parseResult.success) {
-    res.status(400).json({ error: parseResult.error.message });
+    res.status(400).json({ error: zodErrorMessage(parseResult.error) });
     return;
   }
 
@@ -2016,10 +2625,8 @@ app.post('/api/bets/cashout', requireAuth, async (req: AuthenticatedRequest, res
   const multiplier = getMultiplierAtTime(elapsedSeconds, GAME_CONFIG.GROWTH_RATE);
   let payoutAmount = Math.floor(bet.amount * multiplier);
 
-  // Cap at max payout
-  if (payoutAmount > GAME_CONFIG.MAX_PAYOUT_CENTS) {
-    payoutAmount = GAME_CONFIG.MAX_PAYOUT_CENTS;
-  }
+  // Cap at max payout for the bet's currency
+  payoutAmount = Math.min(payoutAmount, currencyConfig(bet.currency).maxPayout);
 
   if (bet.isDemo) {
     user.demoBalance += payoutAmount;
@@ -2074,7 +2681,7 @@ app.post('/api/wallet/topup', requireAuth, async (req: AuthenticatedRequest, res
   }
 
   userLastTopupTime.set(userId, now);
-  const topupAmount = GAME_CONFIG.TOP_UP_DEMO_AMOUNT_CENTS; // $1,000.00
+  const topupAmount = currencyConfig(user.currency).topUpDemo; // $1,000.00 or 600 000 FCFA
   user.demoBalance += topupAmount;
   user.updatedAt = new Date().toISOString();
   await saveUserRecord(user);
@@ -2107,7 +2714,7 @@ const VerifySchema = z.object({
 app.post('/api/verify', (req: Request, res: Response) => {
   const parseResult = VerifySchema.safeParse(req.body);
   if (!parseResult.success) {
-    res.status(400).json({ error: parseResult.error.message });
+    res.status(400).json({ error: zodErrorMessage(parseResult.error) });
     return;
   }
 
@@ -2139,7 +2746,7 @@ app.post('/api/user/responsible-gambling', requireAuth, async (req: Authenticate
   await syncPaymentLimitsWithKv();
   const parseResult = ResponsibleGamblingSchema.safeParse(req.body);
   if (!parseResult.success) {
-    res.status(400).json({ error: parseResult.error.message });
+    res.status(400).json({ error: zodErrorMessage(parseResult.error) });
     return;
   }
 
@@ -2177,24 +2784,115 @@ app.post('/api/user/responsible-gambling', requireAuth, async (req: Authenticate
   });
 });
 
-// Admin Dashboard Overview & Crash Predictor State (Authenticated Admin Only)
-app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
-  await Promise.all([syncRoundsStateWithKv(true), syncPaymentLimitsWithKv(true)]);
-  syncRounds();
+// Switch the account currency (USD <-> XAF). Real cash is never converted: the switch is only
+// allowed with a zero real balance and no bet in play. Demo credits are converted at the fixed rate.
+const CurrencySwitchSchema = z.object({
+  currency: z.enum(SUPPORTED_CURRENCIES as unknown as [CurrencyCode, ...CurrencyCode[]]),
+});
 
-  const knownUsers = await loadAllKnownUsers();
-  const now = Date.now();
-  let totalWagered = 0;
-  let totalPayout = 0;
-
-  for (const b of bets.values()) {
-    if (!b.isDemo) {
-      totalWagered += b.amount;
-      if (b.payoutAmount) totalPayout += b.payoutAmount;
-    }
+app.post('/api/user/currency', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = CurrencySwitchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Choose USD or XAF.' });
+    return;
+  }
+  const user = req.authUser!;
+  const from = userCurrency(user);
+  const to = parsed.data.currency;
+  if (from === to) {
+    res.json({ success: true, user: resolveUserWithEffectiveLimits(user) });
+    return;
+  }
+  if (user.uid === DEFAULT_DEMO_USER_ID) {
+    res.status(403).json({ error: 'The shared demo account stays in USD. Create your own account to play in XAF.' });
+    return;
+  }
+  if (user.pendingDepositId) {
+    res.status(400).json({ error: 'Wait for your pending deposit to be approved before changing currency.' });
+    return;
+  }
+  if (user.pendingWithdrawalId) {
+    res.status(400).json({ error: 'Wait for your withdrawal in transit to be completed before changing currency.' });
+    return;
+  }
+  if (user.balance !== 0) {
+    res.status(400).json({
+      error: `Withdraw your real balance (${formatMoney(user.balance, from)}) before changing currency.`,
+    });
+    return;
+  }
+  const inPlay = (await loadUserRecentBets(user.uid)).some(b => b.status === 'placed');
+  if (inPlay) {
+    res.status(400).json({ error: 'Wait for your current bets to settle before changing currency.' });
+    return;
   }
 
-  const ggr = totalWagered - totalPayout;
+  await syncPaymentLimitsWithKv(true);
+  const fromCfg = currencyConfig(from);
+  const toCfg = currencyConfig(to);
+  const oldDemo = user.demoBalance;
+  user.currency = to;
+  user.demoBalance = convertMinor(oldDemo, from, to);
+  user.dailyLossLimit =
+    user.dailyLossLimit === undefined || user.dailyLossLimit === fromCfg.defaultDailyLoss
+      ? toCfg.defaultDailyLoss
+      : convertMinor(user.dailyLossLimit, from, to);
+  // Admin-set custom limits were set in the old currency: drop them back to the new currency's globals
+  const limits = globalLimitsFor(to);
+  user.hasCustomPaymentLimits = false;
+  user.dailyDepositLimit = limits.deposit;
+  user.dailyWithdrawLimit = limits.withdraw;
+  user.updatedAt = new Date().toISOString();
+  await saveUserRecord(user);
+
+  await appendLedgerEntry({
+    id: `led_${crypto.randomUUID()}`,
+    userId: user.uid,
+    type: 'adjustment',
+    amount: 0, // re-denomination only: no credits added or removed
+    balanceAfter: user.demoBalance,
+    refId: `currency_switch_${from}_${to}_from_${oldDemo}`,
+    isDemo: true,
+    currency: to,
+    createdAt: new Date().toISOString(),
+  });
+
+  res.json({
+    success: true,
+    message: `Account currency changed to ${to}. Demo credits converted: ${formatMoney(oldDemo, from)} → ${formatMoney(user.demoBalance, to)}.`,
+    user: resolveUserWithEffectiveLimits(user),
+  });
+});
+
+// Admin Dashboard Overview & Crash Predictor State (Authenticated Admin Only)
+app.get('/api/admin/overview', requireAdminAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+  await Promise.all([
+    syncRoundsStateWithKv(true),
+    syncPaymentLimitsWithKv(true),
+    syncCollectionAccounts(),
+    syncWithdrawalSettings(),
+  ]);
+  syncRounds();
+
+  const [knownUsers, platform, pendingDeposits, reviewedDeposits] = await Promise.all([
+    loadAllKnownUsers(),
+    loadPlatformStats(),
+    loadPendingDeposits(),
+    loadRecentReviewedDeposits(),
+  ]);
+  const [pendingWithdrawals, reviewedWithdrawals] = await Promise.all([
+    loadPendingWithdrawals(),
+    loadRecentReviewedWithdrawals(),
+  ]);
+  // Withdrawal totals count money actually paid out: requests still in transit are listed apart
+  const inTransitSum = (c: CurrencyCode) =>
+    pendingWithdrawals.filter(w => w.currency === c).reduce((acc, w) => acc + w.amount, 0);
+  // Deposit totals below count confirmed money only: claims still awaiting review are listed apart
+  const pendingSum = (c: CurrencyCode) =>
+    pendingDeposits.filter(d => d.currency === c).reduce((acc, d) => acc + d.claimedAmount, 0);
+  const now = Date.now();
+  // Real players only: the built-in demo account and simulated bots are excluded from stats
+  const realPlayers = knownUsers.filter(u => isTrackedPlayer(u.uid) && u.role !== 'admin');
   const allRounds = Array.from(rounds.values()).sort((a, b) => a.bettingOpensAt - b.bettingOpensAt);
 
   let active = allRounds.find(r => r.status === 'flying' || r.status === 'betting');
@@ -2204,6 +2902,27 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req: Authentic
       .find(r => r.status === 'crashed' && now < r.crashTime + GAME_CONFIG.COOLDOWN_MS);
   }
   const activeSecret = active ? roundSecrets.get(active.roundId) : undefined;
+
+  // Player bets on the live round, from storage (memory counters miss other instances)
+  const activeBetTotals = { totalBets: 0, totalWagered: 0, totalPayout: 0 };
+  if (active) {
+    const merged = new Map<string, BetDoc>();
+    for (const b of bets.values()) {
+      if (b.roundId === active.roundId && !b.userId.startsWith('bot_')) merged.set(b.betId, b);
+    }
+    if (HAS_KV) {
+      for (const b of (await kvGetJson<BetDoc[]>(`aviator:round_bets:${active.roundId}`)) || []) {
+        if (!b.userId.startsWith('bot_')) merged.set(b.betId, b);
+      }
+    }
+    // Mixed USD/XAF bets: report the live round in USD cents (XAF converted at the indicative rate)
+    for (const b of merged.values()) {
+      const c = normalizeCurrency(b.currency);
+      activeBetTotals.totalBets += 1;
+      activeBetTotals.totalWagered += convertMinor(b.amount, c, 'USD');
+      activeBetTotals.totalPayout += convertMinor(b.payoutAmount || 0, c, 'USD');
+    }
+  }
   const activeElapsedSec =
     active && active.status === 'flying' ? Math.max(0, (now - active.startTime) / 1000) : 0;
   const activeCurrentMultiplier =
@@ -2232,37 +2951,81 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req: Authentic
 
   res.json({
     stats: {
-      totalUsers: knownUsers.length,
-      totalRounds: rounds.size,
-      totalBetsPlaced: bets.size,
-      demoGGRCents: Array.from(bets.values()).reduce((acc, b) => acc + (b.amount - (b.payoutAmount || 0)), 0),
-      realGGRCents: ggr,
+      totalUsers: realPlayers.length,
+      totalRealBalanceCents: realPlayers
+        .filter(u => userCurrency(u) === 'USD')
+        .reduce((acc, u) => acc + (u.balance || 0), 0),
+      totalBetsPlaced: platform.betsPlaced,
+      // Same figures for XAF accounts, in whole francs (never mixed into the USD totals)
+      xaf: {
+        players: realPlayers.filter(u => userCurrency(u) === 'XAF').length,
+        totalRealBalance: realPlayers
+          .filter(u => userCurrency(u) === 'XAF')
+          .reduce((acc, u) => acc + (u.balance || 0), 0),
+        realWagered: platform.realWageredCents_XAF,
+        realPayout: platform.realPayoutCents_XAF,
+        realGGR: platform.realWageredCents_XAF - platform.realPayoutCents_XAF,
+        demoGGR: platform.demoWageredCents_XAF - platform.demoPayoutCents_XAF,
+        realDeposits: platform.realDepositsCents_XAF - pendingSum('XAF'),
+        realWithdrawals: platform.realWithdrawalsCents_XAF - inTransitSum('XAF'),
+        pendingDeposits: pendingSum('XAF'),
+        withdrawalsInTransit: inTransitSum('XAF'),
+      },
+      pendingWithdrawalsCount: pendingWithdrawals.length,
+      withdrawalsInTransitCents: inTransitSum('USD'),
+      pendingDepositsCount: pendingDeposits.length,
+      pendingDepositsCents: pendingSum('USD'),
+      realBetsPlaced: platform.realBetsPlaced,
+      realWageredCents: platform.realWageredCents,
+      realPayoutCents: platform.realPayoutCents,
+      realGGRCents: platform.realWageredCents - platform.realPayoutCents,
+      demoGGRCents: platform.demoWageredCents - platform.demoPayoutCents,
+      realDepositsCents: platform.realDepositsCents - pendingSum('USD'),
+      realWithdrawalsCents: platform.realWithdrawalsCents - inTransitSum('USD'),
+      statsTrackingSince: platform.trackingSince,
       houseEdge: GAME_CONFIG.DEFAULT_HOUSE_EDGE,
       growthRate: GAME_CONFIG.GROWTH_RATE,
     },
     crashControl,
     paymentLimits,
-    usersSummary: knownUsers.map(u => ({
+    collectionAccounts,
+    deposits: { pending: pendingDeposits, recent: reviewedDeposits },
+    withdrawals: { pending: pendingWithdrawals, recent: reviewedWithdrawals },
+    withdrawalSettings,
+    usersSummary: [...knownUsers]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map(u => ({
       uid: u.uid,
       email: u.email,
       displayName: u.displayName,
       role: u.role,
+      isDemoAccount: u.uid === DEFAULT_DEMO_USER_ID,
+      createdAt: u.createdAt,
       balance: u.balance,
-      dailyDepositLimit: u.dailyDepositLimit ?? paymentLimits.dailyDepositLimitCents,
-      dailyWithdrawLimit: u.dailyWithdrawLimit ?? paymentLimits.dailyWithdrawLimitCents,
+      demoBalance: u.demoBalance,
+      currency: userCurrency(u),
+      dailyDepositLimit: u.hasCustomPaymentLimits
+        ? u.dailyDepositLimit ?? globalLimitsFor(userCurrency(u)).deposit
+        : globalLimitsFor(userCurrency(u)).deposit,
+      dailyWithdrawLimit: u.hasCustomPaymentLimits
+        ? u.dailyWithdrawLimit ?? globalLimitsFor(userCurrency(u)).withdraw
+        : globalLimitsFor(userCurrency(u)).withdraw,
       hasCustomPaymentLimits: Boolean(u.hasCustomPaymentLimits),
     })),
     serverTime: now,
     activeRound: active
       ? {
           ...active,
+          ...activeBetTotals,
           currentMultiplier: activeCurrentMultiplier,
           crashPoint: activeSecret?.crashPoint ?? active.crashPoint ?? 1.0,
           isManualOverride: Boolean(activeSecret?.isManualOverride),
         }
       : null,
     upcomingRounds,
+    // Rounds that have actually opened (upcoming ones are listed separately above)
     recentRoundsWithSecrets: allRounds
+      .filter(r => r.bettingOpensAt <= now)
       .slice(-15)
       .reverse()
       .map(r => {
@@ -2285,12 +3048,16 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req: Authentic
 
 const AdminPaymentLimitsSchema = z.object({
   action: z.enum(['set_global', 'set_user', 'reset_user']),
-  dailyDepositLimitCents: z.number().int().min(0).max(100000000).optional(),
-  dailyWithdrawLimitCents: z.number().int().min(0).max(100000000).optional(),
+  // USD limits are in cents; for set_user they are in the target player's own currency
+  dailyDepositLimitCents: z.number().int().min(0).max(1000000000).optional(),
+  dailyWithdrawLimitCents: z.number().int().min(0).max(1000000000).optional(),
+  // Global XAF limits, in whole francs (set_global only; omitted = unchanged)
+  xafDailyDepositLimit: z.number().int().min(0).max(1000000000).optional(),
+  xafDailyWithdrawLimit: z.number().int().min(0).max(1000000000).optional(),
   userId: z.string().min(1).optional(),
 });
 
-app.post('/api/admin/payment-limits', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/admin/payment-limits', requireAdminAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
   await syncPaymentLimitsWithKv(true);
   const parsed = AdminPaymentLimitsSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -2299,7 +3066,14 @@ app.post('/api/admin/payment-limits', requireAuth, requireAdmin, async (req: Aut
   }
 
   const adminEmail = req.authUser?.email || 'admin';
-  const { action, dailyDepositLimitCents, dailyWithdrawLimitCents, userId } = parsed.data;
+  const {
+    action,
+    dailyDepositLimitCents,
+    dailyWithdrawLimitCents,
+    xafDailyDepositLimit,
+    xafDailyWithdrawLimit,
+    userId,
+  } = parsed.data;
 
   if (action === 'set_global') {
     if (dailyDepositLimitCents === undefined || dailyWithdrawLimitCents === undefined) {
@@ -2307,30 +3081,38 @@ app.post('/api/admin/payment-limits', requireAuth, requireAdmin, async (req: Aut
       return;
     }
     paymentLimits = {
+      ...paymentLimits,
       dailyDepositLimitCents,
       dailyWithdrawLimitCents,
+      ...(xafDailyDepositLimit !== undefined ? { xafDailyDepositLimit } : {}),
+      ...(xafDailyWithdrawLimit !== undefined ? { xafDailyWithdrawLimit } : {}),
       updatedBy: adminEmail,
       updatedAt: new Date().toISOString(),
     };
     await persistPaymentLimits();
 
     // Update non-custom users in memory/store so cached objects reflect latest global limits
-    const allUsers = await loadAllKnownUsers();
+    const allUsers = await loadAllKnownUsers(true);
     for (const u of allUsers) {
       if (!u.hasCustomPaymentLimits) {
         const rawUser = users.get(u.uid);
         if (rawUser) {
-          rawUser.dailyDepositLimit = dailyDepositLimitCents;
-          rawUser.dailyWithdrawLimit = dailyWithdrawLimitCents;
+          const limits = globalLimitsFor(userCurrency(rawUser));
+          rawUser.dailyDepositLimit = limits.deposit;
+          rawUser.dailyWithdrawLimit = limits.withdraw;
           rawUser.updatedAt = new Date().toISOString();
           await saveUserRecord(rawUser);
         }
       }
     }
 
+    const xaf = globalLimitsFor('XAF');
     res.json({
       success: true,
-      message: `Global limits set to $${(dailyDepositLimitCents / 100).toFixed(2)}/day deposit & $${(dailyWithdrawLimitCents / 100).toFixed(2)}/day withdraw.`,
+      message:
+        `Global limits set: USD ${formatMoney(dailyDepositLimitCents, 'USD')}/day deposit & ` +
+        `${formatMoney(dailyWithdrawLimitCents, 'USD')}/day withdraw; XAF ${formatMoney(xaf.deposit, 'XAF')}/day deposit & ` +
+        `${formatMoney(xaf.withdraw, 'XAF')}/day withdraw.`,
       paymentLimits,
     });
     return;
@@ -2345,6 +3127,7 @@ app.post('/api/admin/payment-limits', requireAuth, requireAdmin, async (req: Aut
     res.status(404).json({ error: 'Target player account not found.' });
     return;
   }
+  const targetCurrency = userCurrency(targetUser);
 
   if (action === 'set_user') {
     if (dailyDepositLimitCents === undefined || dailyWithdrawLimitCents === undefined) {
@@ -2359,16 +3142,17 @@ app.post('/api/admin/payment-limits', requireAuth, requireAdmin, async (req: Aut
 
     res.json({
       success: true,
-      message: `Custom limits saved for ${targetUser.email}: $${(dailyDepositLimitCents / 100).toFixed(2)}/day deposit & $${(dailyWithdrawLimitCents / 100).toFixed(2)}/day withdraw.`,
+      message: `Custom limits saved for ${targetUser.email}: ${formatMoney(dailyDepositLimitCents, targetCurrency)}/day deposit & ${formatMoney(dailyWithdrawLimitCents, targetCurrency)}/day withdraw.`,
       paymentLimits,
     });
     return;
   }
 
-  // reset_user -> inherit global limits
+  // reset_user -> inherit the global limits for the player's currency
+  const limits = globalLimitsFor(targetCurrency);
   targetUser.hasCustomPaymentLimits = false;
-  targetUser.dailyDepositLimit = paymentLimits.dailyDepositLimitCents;
-  targetUser.dailyWithdrawLimit = paymentLimits.dailyWithdrawLimitCents;
+  targetUser.dailyDepositLimit = limits.deposit;
+  targetUser.dailyWithdrawLimit = limits.withdraw;
   targetUser.updatedAt = new Date().toISOString();
   await saveUserRecord(targetUser);
 
@@ -2396,7 +3180,7 @@ const AdminCrashControlSchema = z.object({
   pin: z.boolean().optional(),
 });
 
-app.post('/api/admin/crash-control', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/admin/crash-control', requireAdminAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
   await syncRoundsStateWithKv(true);
   syncRounds();
 
@@ -2590,14 +3374,15 @@ const RegisterSchema = z.object({
   phone: z.string().min(6, 'Valid phone required for MoMo/OM payouts').optional(),
   password: z.string().min(4, 'Password must be at least 4 characters'),
   country: z.string().default('GH'),
-  currency: z.string().default('USD'),
+  // Account currency: USD or XAF. Any other value (e.g. a local currency we don't support yet) plays in USD.
+  currency: z.string().default('USD').transform(c => normalizeCurrency(c)),
   ageVerified: z.boolean().refine(val => val === true, 'You must be 18+ to create an account'),
 });
 
 app.post('/api/auth/register', async (req: Request, res: Response) => {
   const result = RegisterSchema.safeParse(req.body);
   if (!result.success) {
-    res.status(400).json({ error: result.error.message || 'Invalid registration data' });
+    res.status(400).json({ error: zodErrorMessage(result.error, 'Invalid registration data') });
     return;
   }
   const { displayName, email, phone, password, country, currency } = result.data;
@@ -2608,6 +3393,13 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
   if (existing) {
     res.status(409).json({ error: 'An account with this email already exists. Please log in.' });
     return;
+  }
+  if (phone) {
+    const phoneOwner = await findUserByIdentifier(phone);
+    if (phoneOwner) {
+      res.status(409).json({ error: 'This phone number is already linked to another account. Please log in.' });
+      return;
+    }
   }
 
   const uid = `user_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -2622,7 +3414,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     country,
     currency,
     balance: 0,
-    demoBalance: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS, // 1000 demo credits ($1,000.00)
+    demoBalance: currencyConfig(currency).initialDemo, // $1,000.00 or 600 000 FCFA of demo credits
     isRealMoney: false,
     isVerified: true,
     ageVerified: true,
@@ -2630,9 +3422,9 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     kycStatus: 'verified',
     role: isAdminEmail(normalizedEmail) ? 'admin' : 'user',
     selfExcludedUntil: null,
-    dailyDepositLimit: paymentLimits.dailyDepositLimitCents,
-    dailyWithdrawLimit: paymentLimits.dailyWithdrawLimitCents,
-    dailyLossLimit: 50000,
+    dailyDepositLimit: globalLimitsFor(currency).deposit,
+    dailyWithdrawLimit: globalLimitsFor(currency).withdraw,
+    dailyLossLimit: currencyConfig(currency).defaultDailyLoss,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -2651,10 +3443,11 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     id: `led_${crypto.randomUUID()}`,
     userId: uid,
     type: 'topup',
-    amount: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
-    balanceAfter: GAME_CONFIG.INITIAL_DEMO_BALANCE_CENTS,
+    amount: newUser.demoBalance,
+    balanceAfter: newUser.demoBalance,
     refId: 'signup_bonus',
     isDemo: true,
+    currency,
     createdAt: new Date().toISOString(),
   });
 
@@ -2707,6 +3500,33 @@ app.get('/api/auth/status', async (_req: Request, res: Response) => {
   });
 });
 
+// Per identifier+IP brute-force throttle: 8 failures within 15 minutes locks sign-in for 15 minutes.
+const LOGIN_MAX_FAILURES = 8;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const failedLoginAttempts = new Map<string, { count: number; firstAt: number; lockedUntil: number }>();
+
+function getLoginLockRemainingMs(key: string): number {
+  const entry = failedLoginAttempts.get(key);
+  if (!entry) return 0;
+  const now = Date.now();
+  if (entry.lockedUntil > now) return entry.lockedUntil - now;
+  if (now - entry.firstAt > LOGIN_WINDOW_MS) failedLoginAttempts.delete(key);
+  return 0;
+}
+
+function recordFailedLogin(key: string): void {
+  const now = Date.now();
+  const entry = failedLoginAttempts.get(key);
+  if (!entry || now - entry.firstAt > LOGIN_WINDOW_MS) {
+    failedLoginAttempts.set(key, { count: 1, firstAt: now, lockedUntil: 0 });
+    return;
+  }
+  entry.count += 1;
+  if (entry.count >= LOGIN_MAX_FAILURES) {
+    entry.lockedUntil = now + LOGIN_WINDOW_MS;
+  }
+}
+
 const LoginSchema = z.object({
   identifier: z.string().min(3, 'Email or phone required'),
   password: z.string().min(3, 'Password required'),
@@ -2720,8 +3540,19 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   }
   const { identifier, password } = result.data;
 
+  const throttleKey = `${identifier.trim().toLowerCase()}|${req.ip || 'unknown'}`;
+  const lockedForMs = getLoginLockRemainingMs(throttleKey);
+  if (lockedForMs > 0) {
+    res.status(429).json({
+      error: `Too many failed sign-in attempts. Try again in ${Math.ceil(lockedForMs / 60000)} minute(s).`,
+      code: 'LOGIN_RATE_LIMITED',
+    });
+    return;
+  }
+
   const found = await findUserByIdentifier(identifier);
   if (!found) {
+    recordFailedLogin(throttleKey);
     const missingVercelPersistence = Boolean(process.env.VERCEL && !HAS_KV);
     res.status(401).json({
       error: missingVercelPersistence
@@ -2733,9 +3564,11 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   }
 
   if (!verifyPassword(password, found.passwordHash)) {
+    recordFailedLogin(throttleKey);
     res.status(401).json({ error: 'Incorrect password. Please try again.' });
     return;
   }
+  failedLoginAttempts.delete(throttleKey);
 
   await syncPaymentLimitsWithKv();
   if (isAdminEmail(found.user.email) && found.user.role !== 'admin') {
@@ -2769,198 +3602,618 @@ app.post('/api/auth/logout', async (req: Request, res: Response) => {
 });
 
 /* ----------------------------------------------------
-   MOBILE MONEY & CRYPTO PAYMENTS (MOMO, OM, ETC.)
+   ADMIN AUTHENTICATION (separate, short-lived admin-scoped session)
 ---------------------------------------------------- */
-const DepositSchema = z.object({
-  method: z.enum(['momo', 'om', 'airtel', 'crypto', 'bank']),
-  amountCents: z.number().int().min(100, 'Minimum deposit is $1.00 / 600 XAF').max(10000000),
-  currency: z.string().default('USD'),
-  phoneNumber: z.string().optional(),
-  cryptoAddress: z.string().optional(),
-  cryptoCoin: z.string().optional(),
+const AdminLoginSchema = z.object({
+  email: z.string().trim().min(3, 'Admin email required'),
+  password: z.string().min(1, 'Password required'),
 });
 
-app.post('/api/payments/deposit', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  await syncPaymentLimitsWithKv(true);
-  const result = DepositSchema.safeParse(req.body);
-  if (!result.success) {
-    res.status(400).json({ error: result.error.message || 'Invalid deposit parameters' });
+app.post('/api/admin/auth/login', async (req: Request, res: Response) => {
+  const parsed = AdminLoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: zodErrorMessage(parsed.error) });
     return;
   }
+  const { email, password } = parsed.data;
 
-  const user = req.authUser!;
-  const userId = user.uid;
-  const { method, amountCents, currency, phoneNumber, cryptoAddress, cryptoCoin } = result.data;
-
-  const effectiveLimits = resolveUserWithEffectiveLimits(user);
-  const maxDailyDeposit = effectiveLimits.dailyDepositLimit ?? paymentLimits.dailyDepositLimitCents;
-  const { depositedTodayCents } = await getTodayTransferTotals(userId);
-  if (depositedTodayCents + amountCents > maxDailyDeposit) {
-    const remainingCents = Math.max(0, maxDailyDeposit - depositedTodayCents);
-    res.status(400).json({
-      error: `Deposit exceeds the admin daily deposit limit of $${(maxDailyDeposit / 100).toFixed(2)}/day ($${(remainingCents / 100).toFixed(2)} remaining today).`,
+  const throttleKey = `admin|${email.toLowerCase()}|${req.ip || 'unknown'}`;
+  const lockedForMs = getLoginLockRemainingMs(throttleKey);
+  if (lockedForMs > 0) {
+    res.status(429).json({
+      error: `Too many failed admin sign-in attempts. Try again in ${Math.ceil(lockedForMs / 60000)} minute(s).`,
+      code: 'LOGIN_RATE_LIMITED',
     });
     return;
   }
 
-  if (method === 'momo' || method === 'om' || method === 'airtel') {
-    if (!phoneNumber || phoneNumber.length < 6) {
-      res.status(400).json({ error: `Please provide a valid ${method.toUpperCase()} mobile number.` });
-      return;
-    }
+  const found = await findUserByIdentifier(email);
+  if (found && isAdminEmail(found.user.email) && found.user.role !== 'admin') {
+    found.user.role = 'admin';
+    found.user.updatedAt = new Date().toISOString();
+    await saveUserRecord(found.user);
+  }
+  // One generic message for unknown account, wrong password, and non-admin account,
+  // so the admin login cannot be used to discover which emails are admins.
+  if (!found || !verifyPassword(password, found.passwordHash) || found.user.role !== 'admin') {
+    recordFailedLogin(throttleKey);
+    res.status(401).json({ error: 'Invalid admin credentials.', code: 'ADMIN_AUTH_FAILED' });
+    return;
+  }
+  failedLoginAttempts.delete(throttleKey);
+
+  const token = await createSession(found.user.uid, 'admin');
+  setSessionCookie(req, res, token, 'admin');
+  res.json({
+    success: true,
+    user: resolveUserWithEffectiveLimits(found.user),
+    token,
+    expiresInMs: ADMIN_SESSION_TTL_MS,
+  });
+});
+
+app.get('/api/admin/auth/me', requireAdminAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  res.json({
+    user: resolveUserWithEffectiveLimits(req.authUser!),
+    sessionExpiresAt: req.authExpiresAt,
+  });
+});
+
+app.post('/api/admin/auth/logout', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    await revokeSessionToken(authHeader.slice('Bearer '.length).trim());
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[ADMIN_SESSION_COOKIE_NAME]) {
+    await revokeSessionToken(cookies[ADMIN_SESSION_COOKIE_NAME]);
+  }
+  clearSessionCookie(req, res, 'admin');
+  res.json({ success: true });
+});
+
+/* ----------------------------------------------------
+   MOBILE MONEY & CRYPTO PAYMENTS (MOMO, OM, ETC.)
+---------------------------------------------------- */
+// Numbers the player is told to send money to (only fully configured, enabled ones)
+app.get('/api/payments/collection-accounts', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  await syncCollectionAccounts();
+  res.json({
+    accounts: MANUAL_DEPOSIT_METHODS.map(m => activeCollectionAccount(m)).filter(Boolean),
+  });
+});
+
+// The player's own recent deposit requests and their review status
+app.get('/api/payments/my-deposits', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  res.json({ deposits: await loadUserDeposits(req.authUser!.uid) });
+});
+
+const DepositSchema = z.object({
+  method: z.enum(['momo', 'om'], { message: 'Choose MTN MoMo or Orange Money.' }),
+  amountCents: z.number().int().positive('Deposit amount must be positive'),
+  currency: z.string().optional(), // ignored: deposits are always in the account currency
+  transactionRef: z.string().min(1, 'Enter the transaction ID from your confirmation message.').max(80),
+  senderPhone: z.string().min(6, 'Enter the phone number you sent the money from.').max(30),
+});
+
+// Manual deposit: credited at once (playable), withdrawals locked until an admin reviews it
+app.post('/api/payments/deposit', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  await Promise.all([syncPaymentLimitsWithKv(true), syncCollectionAccounts(true)]);
+  const result = DepositSchema.safeParse(req.body);
+  if (!result.success) {
+    res.status(400).json({ error: zodErrorMessage(result.error, 'Invalid deposit parameters') });
+    return;
   }
 
-  const paymentId = `pay_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const refCode = `${method.toUpperCase()}-${Math.floor(100000 + Math.random() * 900000)}`;
+  // Fresh copy: the pending flag must not come from a stale cache
+  const user = (await loadUserById(req.authUser!.uid)) || req.authUser!;
+  const userId = user.uid;
+  const { method, amountCents, senderPhone } = result.data;
+  const currency = userCurrency(user);
+  const cfg = currencyConfig(currency);
 
-  // Transactionally credit user real balance
+  if (user.selfExcludedUntil && new Date(user.selfExcludedUntil).getTime() > Date.now()) {
+    res.status(403).json({
+      error: `Deposits are paused during your self-exclusion period (until ${new Date(user.selfExcludedUntil).toUTCString()}).`,
+    });
+    return;
+  }
+  if (user.pendingDepositId) {
+    res.status(409).json({
+      error: 'You already have a deposit waiting for approval. You can make another one once it has been reviewed.',
+    });
+    return;
+  }
+
+  const account = activeCollectionAccount(method);
+  if (!account) {
+    res.status(400).json({ error: `${DEPOSIT_METHOD_LABEL[method]} deposits are not available right now.` });
+    return;
+  }
+
+  if (amountCents < cfg.minDeposit || amountCents > cfg.maxDeposit) {
+    res.status(400).json({
+      error: `Deposits must be between ${formatMoney(cfg.minDeposit, currency)} and ${formatMoney(cfg.maxDeposit, currency)}.`,
+    });
+    return;
+  }
+
+  const effectiveLimits = resolveUserWithEffectiveLimits(user);
+  const maxDailyDeposit = effectiveLimits.dailyDepositLimit ?? globalLimitsFor(currency).deposit;
+  const { depositedTodayCents } = await getTodayTransferTotals(userId, currency);
+  if (depositedTodayCents + amountCents > maxDailyDeposit) {
+    const remainingCents = Math.max(0, maxDailyDeposit - depositedTodayCents);
+    res.status(400).json({
+      error: `Deposit exceeds the daily deposit limit of ${formatMoney(maxDailyDeposit, currency)}/day (${formatMoney(remainingCents, currency)} remaining today).`,
+    });
+    return;
+  }
+
+  const transactionRef = normalizeTransactionRef(result.data.transactionRef);
+  if (!/^[A-Z0-9._:/-]{4,60}$/.test(transactionRef)) {
+    res.status(400).json({
+      error: 'That transaction ID does not look right. Copy it exactly as it appears in your confirmation message.',
+    });
+    return;
+  }
+
+  const depositId = `dep_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  if (!(await claimTransactionRef(method, transactionRef, depositId))) {
+    res.status(409).json({ error: 'This transaction ID has already been used for a deposit.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const deposit: DepositRequest = {
+    id: depositId,
+    userId,
+    userEmail: user.email,
+    userDisplayName: user.displayName,
+    method,
+    currency,
+    claimedAmount: amountCents,
+    transactionRef,
+    senderPhone: senderPhone.trim(),
+    collectionNumber: account.number,
+    collectionName: account.accountName,
+    status: 'pending',
+    createdAt: nowIso,
+  };
+
+  // Credit now so the player can play; the pending flag locks withdrawals
   user.balance += amountCents;
-  user.updatedAt = new Date().toISOString();
+  user.pendingDepositId = depositId;
+  user.updatedAt = nowIso;
   await saveUserRecord(user);
+  await saveDepositRequest(deposit);
+  if (HAS_KV) {
+    await kvCmd('LPUSH', `aviator:user_deposits:${userId}`, depositId);
+    await kvCmd('LTRIM', `aviator:user_deposits:${userId}`, 0, 49);
+  }
 
-  // Immutable append-only ledger entry
   await appendLedgerEntry({
     id: `led_${crypto.randomUUID()}`,
     userId,
     type: 'deposit',
     amount: amountCents,
     balanceAfter: user.balance,
-    refId: paymentId,
+    refId: depositId,
     isDemo: false,
-    createdAt: new Date().toISOString(),
-  });
-
-  const tx: import('./src/types/game.ts').PaymentTransaction = {
-    id: paymentId,
-    userId,
-    type: 'deposit',
-    method,
-    amountCents,
     currency,
-    status: 'completed',
-    accountDetails: {
-      phoneNumber,
-      cryptoAddress,
-      cryptoCoin,
-    },
-    reference: refCode,
-    createdAt: new Date().toISOString(),
-  };
-
-  payments.push(tx);
+    createdAt: nowIso,
+  });
 
   res.json({
     success: true,
-    payment: tx,
+    deposit,
     newBalance: user.balance,
-    message: method === 'momo'
-      ? `MTN MoMo push notification approved! Credited $${(amountCents / 100).toFixed(2)} to real balance.`
-      : method === 'om'
-      ? `Orange Money payment confirmed! Credited $${(amountCents / 100).toFixed(2)} to real balance.`
-      : `Deposit of $${(amountCents / 100).toFixed(2)} credited successfully!`,
+    user: resolveUserWithEffectiveLimits(user),
+    message: `${formatMoney(amountCents, currency)} added to your balance, pending approval. You can play with it now; withdrawals unlock once an admin confirms the payment.`,
+  });
+});
+
+/* ---------- Admin: receiving numbers & deposit review ---------- */
+
+const CollectionAccountsSchema = z.object({
+  accounts: z
+    .array(
+      z.object({
+        method: z.enum(['momo', 'om']),
+        number: z.string().max(30),
+        accountName: z.string().max(60),
+        enabled: z.boolean(),
+      })
+    )
+    .max(2),
+});
+
+app.post('/api/admin/collection-accounts', requireAdminAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = CollectionAccountsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: zodErrorMessage(parsed.error, 'Invalid receiving accounts.') });
+    return;
+  }
+  for (const a of parsed.data.accounts) {
+    if (a.enabled && (a.number.trim().length < 6 || a.accountName.trim().length < 2)) {
+      res.status(400).json({
+        error: `Enter a phone number and account name for ${DEPOSIT_METHOD_LABEL[a.method]} before enabling it.`,
+      });
+      return;
+    }
+  }
+  collectionAccounts = sanitizeCollectionAccounts(parsed.data.accounts);
+  if (HAS_KV) {
+    await kvSetJson('aviator:admin:collection_accounts', collectionAccounts);
+    collectionAccountsSyncedAt = Date.now();
+  } else {
+    persistLocalStore();
+  }
+  res.json({ success: true, collectionAccounts, message: 'Receiving numbers saved.' });
+});
+
+const DepositReviewSchema = z.object({
+  action: z.enum(['approve', 'reject']),
+  /** Amount actually received, in the deposit's currency (approve only; defaults to the claimed amount) */
+  approvedAmount: z.number().int().positive('Approved amount must be above zero. Use Reject instead.').optional(),
+  note: z.string().max(200).optional(),
+});
+
+app.post('/api/admin/deposits/:id/review', requireAdminAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = DepositReviewSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: zodErrorMessage(parsed.error, 'Invalid review.') });
+    return;
+  }
+  const depositId = String(req.params.id);
+  if (!(await acquireDepositReviewLock(depositId))) {
+    res.status(409).json({ error: 'This deposit is already being reviewed.' });
+    return;
+  }
+  try {
+    const deposit = await loadDepositRequest(depositId);
+    if (!deposit) {
+      res.status(404).json({ error: 'Deposit not found.' });
+      return;
+    }
+    if (deposit.status !== 'pending') {
+      res.status(409).json({ error: `This deposit was already ${deposit.status}.` });
+      return;
+    }
+    const player = await loadUserById(deposit.userId);
+    if (!player) {
+      res.status(404).json({ error: 'Player account not found.' });
+      return;
+    }
+
+    const { action, note } = parsed.data;
+    const approvedAmount = action === 'approve' ? parsed.data.approvedAmount ?? deposit.claimedAmount : 0;
+    if (approvedAmount > currencyConfig(deposit.currency).maxDeposit) {
+      res.status(400).json({ error: 'Approved amount is above the maximum deposit.' });
+      return;
+    }
+
+    // Difference rule: move the balance by (approved - claimed), never below zero
+    const correction = approvedAmount - deposit.claimedAmount;
+    const before = player.balance;
+    const after = Math.max(0, before + correction);
+    const applied = after - before;
+    const nowIso = new Date().toISOString();
+
+    player.balance = after;
+    if (player.pendingDepositId === deposit.id) player.pendingDepositId = null;
+    player.updatedAt = nowIso;
+    await saveUserRecord(player);
+
+    if (correction !== 0) {
+      await appendLedgerEntry({
+        id: `led_${crypto.randomUUID()}`,
+        userId: player.uid,
+        type: 'adjustment',
+        amount: applied,
+        balanceAfter: player.balance,
+        refId: `depadj_${deposit.id}`,
+        isDemo: false,
+        currency: deposit.currency,
+        depositCorrection: correction,
+        createdAt: nowIso,
+      });
+    }
+
+    const adminEmail = req.authUser?.email || 'admin';
+    const reviewed: DepositRequest = {
+      ...deposit,
+      status: action === 'approve' ? 'approved' : 'rejected',
+      approvedAmount,
+      balanceAdjustment: applied,
+      reviewedBy: adminEmail,
+      reviewedAt: nowIso,
+      ...(note?.trim() ? { reviewNote: note.trim() } : {}),
+    };
+    await saveDepositRequest(reviewed);
+    if (HAS_KV) {
+      await kvCmd('LPUSH', 'aviator:deposits:recent', deposit.id);
+      await kvCmd('LTRIM', 'aviator:deposits:recent', 0, 199);
+    }
+
+    const fmt = (n: number) => formatMoney(n, deposit.currency);
+    const outcome =
+      action === 'reject'
+        ? `Rejected ${fmt(deposit.claimedAmount)} from ${player.email}.`
+        : correction === 0
+        ? `Approved ${fmt(approvedAmount)} for ${player.email}.`
+        : `Approved ${fmt(approvedAmount)} for ${player.email} (claimed ${fmt(deposit.claimedAmount)}).`;
+    const balanceNote =
+      applied !== correction
+        ? ` Balance went from ${fmt(before)} to ${fmt(after)}: the player had already spent part of it.`
+        : correction !== 0
+        ? ` Balance ${correction > 0 ? 'raised' : 'lowered'} by ${fmt(Math.abs(correction))} to ${fmt(after)}.`
+        : '';
+    res.json({ success: true, deposit: reviewed, message: outcome + balanceNote });
+  } finally {
+    await releaseDepositReviewLock(depositId);
+  }
+});
+
+// The player's withdrawals plus the rules that apply to their next one
+app.get('/api/payments/my-withdrawals', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  await syncWithdrawalSettings();
+  const user = req.authUser!;
+  const currency = userCurrency(user);
+  const lastDeposit = await lastConfirmedDepositAmount(user.uid, currency);
+  res.json({
+    withdrawals: await loadUserWithdrawals(user.uid),
+    rules: {
+      currency,
+      lastDepositAmount: lastDeposit,
+      minimumWithdrawal: minimumWithdrawal(currency, lastDeposit),
+      processingTime: withdrawalSettings.processingTime,
+    },
   });
 });
 
 const WithdrawSchema = z.object({
-  method: z.enum(['momo', 'om', 'airtel', 'crypto', 'bank']),
-  amountCents: z.number().int().min(200, 'Minimum withdrawal is $2.00 / 1200 XAF').max(10000000),
-  currency: z.string().default('USD'),
-  phoneNumber: z.string().optional(),
-  cryptoAddress: z.string().optional(),
-  accountName: z.string().optional(),
+  method: z.enum(['momo', 'om'], { message: 'Choose MTN MoMo or Orange Money.' }),
+  amountCents: z.number().int().positive('Withdrawal amount must be positive'),
+  currency: z.string().optional(), // ignored: withdrawals are always in the account currency
+  phoneNumber: z.string().trim().min(6, 'Enter the mobile money number to send to.').max(30),
+  accountName: z.string().trim().min(2, 'Enter the name registered on that mobile money account.').max(60),
 });
 
+// Withdrawal request: amount leaves the wallet now and waits in transit for an admin
 app.post('/api/payments/withdraw', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  await syncPaymentLimitsWithKv(true);
+  await Promise.all([syncPaymentLimitsWithKv(true), syncWithdrawalSettings(true)]);
   const result = WithdrawSchema.safeParse(req.body);
   if (!result.success) {
-    res.status(400).json({ error: result.error.message || 'Invalid withdrawal parameters' });
+    res.status(400).json({ error: zodErrorMessage(result.error, 'Invalid withdrawal parameters') });
     return;
   }
 
-  const user = req.authUser!;
+  // Fresh copy so balance and pending flags are current
+  const user = (await loadUserById(req.authUser!.uid)) || req.authUser!;
   const userId = user.uid;
-  const { method, amountCents, currency, phoneNumber, cryptoAddress, accountName } = result.data;
+  const { method, amountCents, phoneNumber, accountName } = result.data;
+  const currency = userCurrency(user);
+  const fmt = (n: number) => formatMoney(n, currency);
+
+  if (user.pendingDepositId) {
+    res.status(403).json({
+      error: 'Withdrawals are locked until your pending deposit has been approved by an admin.',
+    });
+    return;
+  }
+  if (user.pendingWithdrawalId) {
+    res.status(409).json({
+      error: 'You already have a withdrawal in transit. You can request another one once it has been completed.',
+    });
+    return;
+  }
+
+  // Rule: each withdrawal must be at least twice the last confirmed deposit
+  const lastDeposit = await lastConfirmedDepositAmount(userId, currency);
+  const minimum = minimumWithdrawal(currency, lastDeposit);
+  if (user.balance < minimum) {
+    res.status(400).json({
+      error:
+        lastDeposit > 0 && minimum === 2 * lastDeposit
+          ? `You need at least ${fmt(minimum)} in your wallet to withdraw (twice your last deposit of ${fmt(lastDeposit)}). Your balance is ${fmt(user.balance)}.`
+          : `Your balance (${fmt(user.balance)}) is below the minimum withdrawal of ${fmt(minimum)}.`,
+    });
+    return;
+  }
+  if (amountCents < minimum) {
+    res.status(400).json({
+      error:
+        lastDeposit > 0 && minimum === 2 * lastDeposit
+          ? `Minimum withdrawal is ${fmt(minimum)}: twice your last deposit of ${fmt(lastDeposit)}.`
+          : `Minimum withdrawal is ${fmt(minimum)}.`,
+    });
+    return;
+  }
+  if (user.balance < amountCents) {
+    res.status(400).json({
+      error: `Insufficient balance. You have ${fmt(user.balance)}, requested ${fmt(amountCents)}.`,
+    });
+    return;
+  }
 
   const effectiveLimits = resolveUserWithEffectiveLimits(user);
-  const maxDailyWithdraw = effectiveLimits.dailyWithdrawLimit ?? paymentLimits.dailyWithdrawLimitCents;
-  const { withdrawnTodayCents } = await getTodayTransferTotals(userId);
+  const maxDailyWithdraw = effectiveLimits.dailyWithdrawLimit ?? globalLimitsFor(currency).withdraw;
+  const { withdrawnTodayCents } = await getTodayTransferTotals(userId, currency);
   if (withdrawnTodayCents + amountCents > maxDailyWithdraw) {
     const remainingCents = Math.max(0, maxDailyWithdraw - withdrawnTodayCents);
     res.status(400).json({
-      error: `Withdrawal exceeds the admin daily withdrawal limit of $${(maxDailyWithdraw / 100).toFixed(2)}/day ($${(remainingCents / 100).toFixed(2)} remaining today).`,
+      error: `Withdrawal exceeds the daily withdrawal limit of ${fmt(maxDailyWithdraw)}/day (${fmt(remainingCents)} remaining today).`,
     });
     return;
   }
 
-  if (user.balance < amountCents) {
-    res.status(400).json({
-      error: `Insufficient real balance. You have $${(user.balance / 100).toFixed(2)}, requested $${(amountCents / 100).toFixed(2)}.`,
-    });
-    return;
-  }
+  const nowIso = new Date().toISOString();
+  const withdrawalId = `wdr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const withdrawal: WithdrawalRequest = {
+    id: withdrawalId,
+    userId,
+    userEmail: user.email,
+    userDisplayName: user.displayName,
+    method,
+    currency,
+    amount: amountCents,
+    phone: phoneNumber,
+    accountName,
+    lastDepositAmount: lastDeposit,
+    status: 'pending',
+    createdAt: nowIso,
+  };
 
-  if (method === 'momo' || method === 'om' || method === 'airtel') {
-    if (!phoneNumber || phoneNumber.length < 6) {
-      res.status(400).json({ error: `Please provide a valid ${method.toUpperCase()} mobile number.` });
-      return;
-    }
-  } else if (method === 'crypto') {
-    if (!cryptoAddress || cryptoAddress.length < 10) {
-      res.status(400).json({ error: 'Please enter a valid destination crypto wallet address.' });
-      return;
-    }
-  }
-
-  // Atomically deduct user real balance
+  // Move the money out of the wallet into transit: it can no longer be bet
   user.balance -= amountCents;
-  user.updatedAt = new Date().toISOString();
+  user.pendingWithdrawalId = withdrawalId;
+  user.inTransitAmount = amountCents;
+  user.updatedAt = nowIso;
   await saveUserRecord(user);
+  await saveWithdrawalRequest(withdrawal);
+  if (HAS_KV) {
+    await kvCmd('LPUSH', `aviator:user_withdrawals:${userId}`, withdrawalId);
+    await kvCmd('LTRIM', `aviator:user_withdrawals:${userId}`, 0, 49);
+  }
 
-  const paymentId = `wdr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const refCode = `WDR-${method.toUpperCase()}-${Math.floor(100000 + Math.random() * 900000)}`;
-
-  // Append-only ledger record
   await appendLedgerEntry({
     id: `led_${crypto.randomUUID()}`,
     userId,
     type: 'withdrawal',
     amount: -amountCents,
     balanceAfter: user.balance,
-    refId: paymentId,
+    refId: withdrawalId,
     isDemo: false,
-    createdAt: new Date().toISOString(),
-  });
-
-  const tx: import('./src/types/game.ts').PaymentTransaction = {
-    id: paymentId,
-    userId,
-    type: 'withdrawal',
-    method,
-    amountCents,
     currency,
-    status: 'completed',
-    accountDetails: {
-      phoneNumber,
-      cryptoAddress,
-      accountName,
-    },
-    reference: refCode,
-    createdAt: new Date().toISOString(),
-  };
-
-  payments.push(tx);
+    createdAt: nowIso,
+  });
 
   res.json({
     success: true,
-    payment: tx,
+    withdrawal,
     newBalance: user.balance,
-    message: method === 'momo'
-      ? `Withdrawal of $${(amountCents / 100).toFixed(2)} sent directly to MTN MoMo ${phoneNumber}!`
-      : method === 'om'
-      ? `Withdrawal of $${(amountCents / 100).toFixed(2)} sent directly to Orange Money ${phoneNumber}!`
-      : `Withdrawal of $${(amountCents / 100).toFixed(2)} sent to wallet ${cryptoAddress?.slice(0, 8)}...!`,
+    user: resolveUserWithEffectiveLimits(user),
+    message: `Withdrawal of ${fmt(amountCents)} to ${DEPOSIT_METHOD_LABEL[method]} ${phoneNumber} (${accountName}) is on its way. You should receive it ${withdrawalSettings.processingTime}. If it cannot be sent, the money returns to your wallet.`,
   });
+});
+
+/* ---------- Admin: withdrawal payouts ---------- */
+
+const WithdrawalSettingsSchema = z.object({
+  processingTime: z.string().trim().min(3, 'Describe how long payouts take, e.g. "within 24 hours".').max(80),
+});
+
+app.post('/api/admin/withdrawal-settings', requireAdminAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = WithdrawalSettingsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: zodErrorMessage(parsed.error, 'Invalid settings.') });
+    return;
+  }
+  withdrawalSettings = { processingTime: parsed.data.processingTime };
+  if (HAS_KV) {
+    await kvSetJson('aviator:admin:withdrawal_settings', withdrawalSettings);
+    withdrawalSettingsSyncedAt = Date.now();
+  } else {
+    persistLocalStore();
+  }
+  res.json({ success: true, withdrawalSettings, message: `Players will be told: "You should receive it ${withdrawalSettings.processingTime}."` });
+});
+
+const WithdrawalReviewSchema = z.object({
+  action: z.enum(['paid', 'reject']),
+  /** Transaction ID of the transfer the admin sent (required when marking paid) */
+  payoutRef: z.string().trim().max(80).optional(),
+  note: z.string().max(200).optional(),
+});
+
+app.post('/api/admin/withdrawals/:id/review', requireAdminAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = WithdrawalReviewSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: zodErrorMessage(parsed.error, 'Invalid review.') });
+    return;
+  }
+  const { action, note } = parsed.data;
+  const payoutRef = parsed.data.payoutRef ? normalizeTransactionRef(parsed.data.payoutRef) : '';
+  if (action === 'paid' && payoutRef.length < 4) {
+    res.status(400).json({ error: 'Enter the transaction ID of the transfer you sent.' });
+    return;
+  }
+
+  const withdrawalId = String(req.params.id);
+  const lockId = `wd:${withdrawalId}`;
+  if (!(await acquireDepositReviewLock(lockId))) {
+    res.status(409).json({ error: 'This withdrawal is already being processed.' });
+    return;
+  }
+  try {
+    const w = await loadWithdrawalRequest(withdrawalId);
+    if (!w) {
+      res.status(404).json({ error: 'Withdrawal not found.' });
+      return;
+    }
+    if (w.status !== 'pending') {
+      res.status(409).json({ error: `This withdrawal was already ${w.status === 'paid' ? 'marked paid' : 'rejected'}.` });
+      return;
+    }
+    const player = await loadUserById(w.userId);
+    if (!player) {
+      res.status(404).json({ error: 'Player account not found.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const fmt = (n: number) => formatMoney(n, w.currency);
+    if (player.pendingWithdrawalId === w.id) {
+      player.pendingWithdrawalId = null;
+      player.inTransitAmount = 0;
+    }
+    if (action === 'reject') {
+      // Send the money back to the wallet
+      player.balance += w.amount;
+    }
+    player.updatedAt = nowIso;
+    await saveUserRecord(player);
+
+    if (action === 'reject') {
+      await appendLedgerEntry({
+        id: `led_${crypto.randomUUID()}`,
+        userId: player.uid,
+        type: 'adjustment', // not 'refund': refunds count as bet refunds in the daily loss limit
+        amount: w.amount,
+        balanceAfter: player.balance,
+        refId: `wdrev_${w.id}`,
+        isDemo: false,
+        currency: w.currency,
+        withdrawalReversal: w.amount,
+        createdAt: nowIso,
+      });
+    }
+
+    const reviewed: WithdrawalRequest = {
+      ...w,
+      status: action === 'paid' ? 'paid' : 'rejected',
+      ...(action === 'paid' ? { payoutRef } : {}),
+      reviewedBy: req.authUser?.email || 'admin',
+      reviewedAt: nowIso,
+      ...(note?.trim() ? { reviewNote: note.trim() } : {}),
+    };
+    await saveWithdrawalRequest(reviewed);
+    if (HAS_KV) {
+      await kvCmd('LPUSH', 'aviator:withdrawals:recent', w.id);
+      await kvCmd('LTRIM', 'aviator:withdrawals:recent', 0, 199);
+    }
+
+    res.json({
+      success: true,
+      withdrawal: reviewed,
+      message:
+        action === 'paid'
+          ? `Recorded: ${fmt(w.amount)} paid to ${player.email} via ${DEPOSIT_METHOD_LABEL[w.method]} (ref ${payoutRef}).`
+          : `Rejected: ${fmt(w.amount)} returned to ${player.email}'s wallet (balance ${fmt(player.balance)}).`,
+    });
+  } finally {
+    await releaseDepositReviewLock(lockId);
+  }
 });
 
 // Start dev or production server when running outside Vercel serverless

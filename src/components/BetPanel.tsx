@@ -2,11 +2,13 @@ import React, { useState, useEffect, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import { sound } from '../lib/sound.ts';
 import type { BetDoc, RoundDoc } from '../types/game.ts';
+import { currencyConfig, formatMoney, parseAmountInput, toInputValue } from '../lib/currency.ts';
 
 interface BetPanelProps {
   panelIndex: 1 | 2;
   currentRound: RoundDoc | null;
-  userBalance: number; // in cents
+  userBalance: number; // minor units of `currency`
+  currency: string;
   currentMultiplier: number;
   userId: string;
   isAuthenticated: boolean;
@@ -21,6 +23,7 @@ export const BetPanel: React.FC<BetPanelProps> = ({
   panelIndex,
   currentRound,
   userBalance,
+  currency,
   currentMultiplier,
   userId: _userId,
   isAuthenticated,
@@ -30,7 +33,9 @@ export const BetPanel: React.FC<BetPanelProps> = ({
   onCashout,
   activeBet,
 }) => {
-  const [amountStr, setAmountStr] = useState<string>('1.00'); // in dollars
+  const cfg = currencyConfig(currency);
+  const money = (minor: number) => formatMoney(minor, cfg.code);
+  const [amountStr, setAmountStr] = useState<string>(() => toInputValue(cfg.quickBets[0], cfg.code)); // major units
   const [autoCashoutEnabled, setAutoCashoutEnabled] = useState<boolean>(false);
   const [autoCashoutStr, setAutoCashoutStr] = useState<string>('2.00');
   const [autoBetEnabled, setAutoBetEnabled] = useState<boolean>(false);
@@ -39,7 +44,16 @@ export const BetPanel: React.FC<BetPanelProps> = ({
 
   const autoBetTriggeredRef = useRef<string | null>(null);
 
-  const amountCents = Math.round((parseFloat(amountStr) || 0) * 100);
+  // Reset the stake when the account currency changes (e.g. $1.00 -> 500 FCFA)
+  const lastCurrencyRef = useRef(cfg.code);
+  useEffect(() => {
+    if (lastCurrencyRef.current === cfg.code) return;
+    lastCurrencyRef.current = cfg.code;
+    setAmountStr(toInputValue(cfg.quickBets[0], cfg.code));
+    setAutoBetEnabled(false);
+  }, [cfg.code, cfg.quickBets]);
+
+  const amountCents = parseAmountInput(amountStr, cfg.code); // minor units
   const autoCashoutVal = autoCashoutEnabled ? parseFloat(autoCashoutStr) || 2.0 : undefined;
 
   // Auto-Bet Logic: when current round enters 'betting' phase, auto-place if authenticated & enabled
@@ -50,7 +64,7 @@ export const BetPanel: React.FC<BetPanelProps> = ({
     // Prevent duplicate triggers for the same round
     if (autoBetTriggeredRef.current === currentRound.roundId) return;
 
-    if (userBalance >= amountCents && amountCents >= 10) {
+    if (userBalance >= amountCents && amountCents >= cfg.minBet && amountCents <= cfg.maxBet) {
       autoBetTriggeredRef.current = currentRound.roundId;
       handlePlaceBet();
     }
@@ -61,8 +75,12 @@ export const BetPanel: React.FC<BetPanelProps> = ({
       onRequireAuth();
       return;
     }
-    if (amountCents < 10) {
-      setFeedback('Min bet is $0.10');
+    if (amountCents < cfg.minBet) {
+      setFeedback(`Min bet is ${money(cfg.minBet)}`);
+      return;
+    }
+    if (amountCents > cfg.maxBet) {
+      setFeedback(`Max bet is ${money(cfg.maxBet)}`);
       return;
     }
     if (amountCents > userBalance) {
@@ -118,24 +136,28 @@ export const BetPanel: React.FC<BetPanelProps> = ({
   };
 
   // Quick Amount Adjusters
-  const adjustAmount = (delta: number) => {
+  // All in minor units, clamped to the currency's bet range
+  const clampBet = (minor: number) => Math.min(cfg.maxBet, Math.max(cfg.minBet, Math.round(minor)));
+
+  const adjustAmount = (direction: 1 | -1) => {
     sound.playTick();
-    const current = parseFloat(amountStr) || 1.0;
-    const next = Math.max(0.1, Math.round((current + delta) * 100) / 100);
-    setAmountStr(next.toFixed(2));
+    const current = amountCents || cfg.quickBets[0];
+    setAmountStr(toInputValue(clampBet(current + direction * cfg.betStep), cfg.code));
   };
 
   const multiplyAmount = (factor: number) => {
     sound.playTick();
-    const current = parseFloat(amountStr) || 1.0;
-    const next = Math.max(0.1, Math.round(current * factor * 100) / 100);
-    setAmountStr(next.toFixed(2));
+    const current = amountCents || cfg.quickBets[0];
+    setAmountStr(toInputValue(clampBet(current * factor), cfg.code));
   };
 
-  const setFixedAmount = (val: number) => {
+  const setFixedAmount = (minor: number) => {
     sound.playTick();
-    setAmountStr(val.toFixed(2));
+    setAmountStr(toInputValue(minor, cfg.code));
   };
+
+  const shortLabel = (minor: number) =>
+    cfg.decimals === 0 ? minor.toLocaleString('fr-FR') : `${cfg.symbol}${minor / 100}`;
 
   const currentWinAmountCents = activeBet ? Math.floor(activeBet.amount * currentMultiplier) : 0;
   const isFlying = currentRound?.status === 'flying';
@@ -186,17 +208,23 @@ export const BetPanel: React.FC<BetPanelProps> = ({
               -
             </button>
             <div className="flex-1 px-1 text-center min-w-0">
-              <span className="text-zinc-500 text-xs sm:text-sm font-bold mr-0.5">$</span>
+              {cfg.decimals === 2 && (
+                <span className="text-zinc-500 text-xs sm:text-sm font-bold mr-0.5">{cfg.symbol}</span>
+              )}
               <input
                 type="number"
-                step="0.10"
-                min="0.10"
-                max="500.00"
+                inputMode={cfg.decimals === 0 ? 'numeric' : 'decimal'}
+                step={cfg.decimals === 0 ? cfg.betStep : 0.1}
+                min={toInputValue(cfg.minBet, cfg.code)}
+                max={toInputValue(cfg.maxBet, cfg.code)}
                 value={amountStr}
                 onChange={(e) => setAmountStr(e.target.value)}
                 disabled={!isAuthenticated || (activeBet !== null && activeBet.status === 'placed')}
                 className="w-14 sm:w-20 text-center font-black text-sm sm:text-base text-white bg-transparent outline-none disabled:opacity-50"
               />
+              {cfg.decimals === 0 && (
+                <span className="text-zinc-500 text-[10px] sm:text-xs font-bold ml-0.5">{cfg.symbol}</span>
+              )}
             </div>
             <button
               type="button"
@@ -210,34 +238,16 @@ export const BetPanel: React.FC<BetPanelProps> = ({
 
           {/* Quick preset buttons */}
           <div className="grid grid-cols-4 gap-1 text-[10px] sm:text-xs font-bold text-zinc-200">
-            <button
-              type="button"
-              onClick={() => setFixedAmount(1.0)}
-              className="py-1.5 sm:py-1.5 rounded-md sm:rounded-lg bg-zinc-800/90 hover:bg-zinc-700 active:scale-95 transition touch-manipulation text-center"
-            >
-              $1
-            </button>
-            <button
-              type="button"
-              onClick={() => setFixedAmount(2.0)}
-              className="py-1.5 sm:py-1.5 rounded-md sm:rounded-lg bg-zinc-800/90 hover:bg-zinc-700 active:scale-95 transition touch-manipulation text-center"
-            >
-              $2
-            </button>
-            <button
-              type="button"
-              onClick={() => setFixedAmount(5.0)}
-              className="py-1.5 sm:py-1.5 rounded-md sm:rounded-lg bg-zinc-800/90 hover:bg-zinc-700 active:scale-95 transition touch-manipulation text-center"
-            >
-              $5
-            </button>
-            <button
-              type="button"
-              onClick={() => setFixedAmount(10.0)}
-              className="py-1.5 sm:py-1.5 rounded-md sm:rounded-lg bg-zinc-800/90 hover:bg-zinc-700 active:scale-95 transition touch-manipulation text-center"
-            >
-              $10
-            </button>
+            {cfg.quickBets.map((minor) => (
+              <button
+                key={minor}
+                type="button"
+                onClick={() => setFixedAmount(minor)}
+                className="py-1.5 sm:py-1.5 rounded-md sm:rounded-lg bg-zinc-800/90 hover:bg-zinc-700 active:scale-95 transition touch-manipulation text-center"
+              >
+                {shortLabel(minor)}
+              </button>
+            ))}
           </div>
 
           <div className="grid grid-cols-2 gap-1 text-[10px] sm:text-xs font-semibold text-zinc-300">
@@ -261,7 +271,7 @@ export const BetPanel: React.FC<BetPanelProps> = ({
         {/* Right Column: Dynamic Action Button */}
         <div className="flex flex-col">
           {/* Active Bet States */}
-          {activeBet && activeBet.status === 'placed' ? (
+          {activeBet && activeBet.status === 'placed' && !isCrashed ? (
             isFlying ? (
               <button
                 type="button"
@@ -273,7 +283,7 @@ export const BetPanel: React.FC<BetPanelProps> = ({
                   CASH OUT
                 </span>
                 <span className="text-lg sm:text-2xl font-black mt-0.5 tracking-tight">
-                  ${(currentWinAmountCents / 100).toFixed(2)}
+                  {money(currentWinAmountCents)}
                 </span>
                 <span className="text-[10px] sm:text-xs font-extrabold text-amber-950/90">
                   @ {currentMultiplier.toFixed(2)}x
@@ -282,7 +292,7 @@ export const BetPanel: React.FC<BetPanelProps> = ({
             ) : (
               <div className="w-full h-full min-h-[68px] sm:min-h-[88px] rounded-xl bg-zinc-800/90 border border-zinc-700/80 flex flex-col items-center justify-center p-2 text-center">
                 <span className="text-[10px] sm:text-xs uppercase tracking-wider font-extrabold text-emerald-400">
-                  PLACED (${(activeBet.amount / 100).toFixed(2)})
+                  PLACED ({money(activeBet.amount)})
                 </span>
                 <span className="text-[9px] sm:text-xs text-zinc-400 mt-0.5">Waiting take-off...</span>
               </div>
@@ -290,18 +300,18 @@ export const BetPanel: React.FC<BetPanelProps> = ({
           ) : activeBet && activeBet.status === 'cashed_out' ? (
             <div className="w-full h-full min-h-[68px] sm:min-h-[88px] rounded-xl bg-emerald-950/40 border border-emerald-500/40 flex flex-col items-center justify-center p-2 text-center">
               <span className="text-[10px] sm:text-xs font-bold uppercase text-emerald-400 tracking-wider">
-                WON ${((activeBet.payoutAmount || 0) / 100).toFixed(2)}
+                WON {money(activeBet.payoutAmount || 0)}
               </span>
               <span className="text-xs sm:text-sm font-black text-white mt-0.5">
                 @{activeBet.cashedOutMultiplier?.toFixed(2)}x
               </span>
             </div>
-          ) : activeBet && activeBet.status === 'lost' ? (
+          ) : activeBet && (activeBet.status === 'lost' || (activeBet.status === 'placed' && isCrashed)) ? (
             <div className="w-full h-full min-h-[68px] sm:min-h-[88px] rounded-xl bg-red-950/30 border border-red-500/30 flex flex-col items-center justify-center p-2 text-center">
               <span className="text-[10px] sm:text-xs font-bold uppercase text-red-400 tracking-wider">
                 FLEW AWAY
               </span>
-              <span className="text-[9px] sm:text-xs text-zinc-400 mt-0.5">-${(activeBet.amount / 100).toFixed(2)}</span>
+              <span className="text-[9px] sm:text-xs text-zinc-400 mt-0.5">-{money(activeBet.amount)}</span>
             </div>
           ) : !isAuthenticated ? (
             <button
@@ -331,7 +341,7 @@ export const BetPanel: React.FC<BetPanelProps> = ({
                 {isBetting ? 'BET' : isFlying ? 'WAIT' : isCrashed ? 'NEXT...' : 'BET'}
               </span>
               <span className="text-[10px] sm:text-xs font-bold opacity-90 mt-0.5">
-                ${(amountCents / 100).toFixed(2)}
+                {money(amountCents)}
               </span>
             </button>
           )}

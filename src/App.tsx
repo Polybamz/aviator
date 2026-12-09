@@ -15,8 +15,7 @@ import { LiveBetsPanel } from './components/LiveBetsPanel.tsx';
 import { ProvablyFairModal } from './components/ProvablyFairModal.tsx';
 import { WalletModal } from './components/WalletModal.tsx';
 import { ResponsibleGamblingModal } from './components/ResponsibleGamblingModal.tsx';
-import { AdminModal } from './components/AdminModal.tsx';
-import { AuthModal } from './components/AuthModal.tsx';
+import { ROUTES, navigate } from './lib/router.ts';
 import type {
   BetDoc,
   LedgerEntryDoc,
@@ -27,7 +26,10 @@ import type {
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
-  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(true);
+  // Sign-in lives on its own page (/login); the game page sends players there when needed
+  const goToLogin = useCallback((notice?: string) => {
+    navigate(ROUTES.login, { state: notice ? { notice } : undefined });
+  }, []);
 
   // Default mode is always 'demo' until user logs in and specifically switches to 'real'
   const [activePlayMode, setActivePlayMode] = useState<'real' | 'demo'>('demo');
@@ -63,13 +65,10 @@ export default function App() {
   const [panel2Bet, setPanel2Bet] = useState<BetDoc | null>(null);
 
   // Modals
-  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [isProvablyFairOpen, setIsProvablyFairOpen] = useState<boolean>(false);
   const [selectedRoundForVerify, setSelectedRoundForVerify] = useState<RoundDoc | null>(null);
   const [isWalletOpen, setIsWalletOpen] = useState<boolean>(false);
   const [isResponsibleGamingOpen, setIsResponsibleGamingOpen] = useState<boolean>(false);
-  const [isAdminOpen, setIsAdminOpen] = useState<boolean>(false);
   const [realMoneyEnabled, setRealMoneyEnabled] = useState<boolean>(true);
 
   const lastRoundIdRef = useRef<string | null>(null);
@@ -114,12 +113,10 @@ export default function App() {
     setActivePlayMode('demo');
     setIsWalletOpen(false);
     setIsResponsibleGamingOpen(false);
-    setIsAdminOpen(false);
     setIsProvablyFairOpen(false);
     setIsMobileLiveBetsOpen(false);
-    if (notice) setAuthNotice(notice);
-    setIsAuthOpen(true);
-  }, []);
+    goToLogin(notice);
+  }, [goToLogin]);
 
   // Restore existing 7-day HttpOnly cookie session on initial load
   useEffect(() => {
@@ -134,21 +131,16 @@ export default function App() {
         });
         if (!cancelled && res && res.ok) {
           const data = await res.json();
-          if (data.user) {
-            setUser(data.user);
-            setIsAuthOpen(false);
-          }
+          if (data.user) setUser(data.user);
           if (data.token) setAuthToken(data.token);
           if (data.ledger) setLedger(data.ledger);
           if (data.recentBets) setMyRecentBets(data.recentBets);
           if (data.realMoneyEnabled !== undefined) setRealMoneyEnabled(data.realMoneyEnabled);
         } else if (!cancelled) {
-          setIsAuthOpen(true);
+          navigate(ROUTES.login, { replace: true });
         }
       } catch {
-        if (!cancelled) setIsAuthOpen(true);
-      } finally {
-        if (!cancelled) setIsRestoringSession(false);
+        if (!cancelled) navigate(ROUTES.login, { replace: true });
       }
     };
     restoreSession();
@@ -229,26 +221,44 @@ export default function App() {
       const res = await safeFetch(`/api/bets/round/${currentRound.roundId}`);
       if (res && res.ok) {
         const data = await res.json();
-        if (data.bets) {
-          setRoundBets(data.bets);
+        if (Array.isArray(data.bets)) {
+          const bets = data.bets as BetDoc[];
+          // Show cashed-out winners first, then biggest stakes (like a live leaderboard)
+          const sorted = [...bets].sort((a, b) => {
+            const aWin = a.status === 'cashed_out' ? 1 : 0;
+            const bWin = b.status === 'cashed_out' ? 1 : 0;
+            if (aWin !== bWin) return bWin - aWin;
+            return b.amount - a.amount;
+          });
+          setRoundBets(sorted);
 
-          if (user) {
-            const p1 = data.bets.find(
-              (b: BetDoc) => b.userId === user.uid && b.panelIndex === 1
-            );
-            if (p1) setPanel1Bet(p1);
-
-            const p2 = data.bets.find(
-              (b: BetDoc) => b.userId === user.uid && b.panelIndex === 2
-            );
-            if (p2) setPanel2Bet(p2);
-          }
+          // The public feed has no userIds, so refresh our own panel bets by betId
+          // (picks up server-side auto-cashouts and crash losses).
+          const byId = new Map(bets.map((b) => [b.betId, b]));
+          const merge = (prev: BetDoc | null) => {
+            if (!prev) return prev;
+            const fresh = byId.get(prev.betId);
+            return fresh ? { ...prev, ...fresh, userId: prev.userId, roundId: prev.roundId } : prev;
+          };
+          setPanel1Bet(merge);
+          setPanel2Bet(merge);
         }
       }
     } catch {
       // Quiet retry on next cycle
     }
-  }, [currentRound?.roundId, user?.uid]);
+  }, [currentRound?.roundId]);
+
+  // Restore panel bets for the active round from the player's own recent bets
+  // (e.g. after a page reload or signing in mid-round).
+  useEffect(() => {
+    if (!user || !currentRound) return;
+    const mine = myRecentBets.filter((b) => b.roundId === currentRound.roundId);
+    const p1 = mine.find((b) => b.panelIndex === 1);
+    const p2 = mine.find((b) => b.panelIndex === 2);
+    if (p1) setPanel1Bet((prev) => prev ?? p1);
+    if (p2) setPanel2Bet((prev) => prev ?? p2);
+  }, [user?.uid, currentRound?.roundId, myRecentBets]);
 
   // Public time & round state polling (independent of auth state)
   useEffect(() => {
@@ -258,7 +268,8 @@ export default function App() {
     }, 100);
 
     const intervalTime = setInterval(syncServerTime, 15000);
-    const intervalGame = setInterval(fetchGameState, 1500);
+    // Fast poll so the crash is shown promptly (crash time is never sent to clients ahead of time)
+    const intervalGame = setInterval(fetchGameState, 500);
 
     const handleVisibilityChange = () => {
       if (!document.hidden) {
@@ -279,30 +290,31 @@ export default function App() {
   // Round bets polling for the active round
   useEffect(() => {
     if (!currentRound?.roundId) return;
-    const intervalBets = setInterval(fetchRoundBets, 2500);
+    void fetchRoundBets();
+    const intervalBets = setInterval(fetchRoundBets, 1500);
     return () => clearInterval(intervalBets);
   }, [currentRound?.roundId, fetchRoundBets]);
+
+  // When the round crashes, pull the settled bets and balance right away
+  useEffect(() => {
+    if (currentRound?.status !== 'crashed') return;
+    void fetchRoundBets();
+    if (user) void fetchUserProfile();
+  }, [currentRound?.status, currentRound?.roundId]);
 
   // Authenticated profile sync (delayed slightly after auth so initial user state isn't raced)
   useEffect(() => {
     if (!user) return;
+    // Load ledger and recent bets shortly after sign-in (brief delay lets KV writes settle)
     const syncTimer = setTimeout(() => {
       fetchUserProfile();
-    }, 3000);
+    }, 600);
     const intervalProfile = setInterval(fetchUserProfile, 15000);
     return () => {
       clearTimeout(syncTimer);
       clearInterval(intervalProfile);
     };
   }, [user?.uid, fetchUserProfile]);
-
-  // Handle Authentication Success (Register or Login)
-  const handleAuthSuccess = (authenticatedUser: UserProfile, token: string) => {
-    setAuthNotice(null);
-    setUser(authenticatedUser);
-    setAuthToken(token);
-    setIsAuthOpen(false);
-  };
 
   const handleLogout = async () => {
     try {
@@ -327,7 +339,7 @@ export default function App() {
     autoCashout?: number
   ): Promise<BetDoc | null> => {
     if (!user) {
-      setIsAuthOpen(true);
+      goToLogin();
       return null;
     }
     if (!currentRound) throw new Error('No active round');
@@ -374,7 +386,7 @@ export default function App() {
   // Cash Out Handler
   const handleCashout = async (betId: string): Promise<boolean> => {
     if (!user) {
-      setIsAuthOpen(true);
+      goToLogin();
       return false;
     }
 
@@ -434,7 +446,7 @@ export default function App() {
   // Demo Top-Up Handler
   const handleTopUpDemo = async () => {
     if (!user) {
-      setIsAuthOpen(true);
+      goToLogin();
       return;
     }
     const res = await fetch('/api/wallet/topup', {
@@ -467,7 +479,7 @@ export default function App() {
     selfExcludeHours?: number;
   }) => {
     if (!user) {
-      setIsAuthOpen(true);
+      goToLogin();
       return;
     }
     const res = await fetch('/api/user/responsible-gambling', {
@@ -496,7 +508,7 @@ export default function App() {
 
   const handleSelectHistoryRound = (round: RoundDoc) => {
     if (!user) {
-      setIsAuthOpen(true);
+      goToLogin();
       return;
     }
     setSelectedRoundForVerify(round);
@@ -511,7 +523,7 @@ export default function App() {
 
   const handleTogglePlayMode = (mode: 'real' | 'demo') => {
     if (!user) {
-      setIsAuthOpen(true);
+      goToLogin();
       return;
     }
     setActivePlayMode(mode);
@@ -526,14 +538,14 @@ export default function App() {
         onTogglePlayMode={handleTogglePlayMode}
         onOpenWallet={() => {
           if (!user) {
-            setIsAuthOpen(true);
+            goToLogin();
           } else {
             setIsWalletOpen(true);
           }
         }}
         onOpenProvablyFair={() => {
           if (!user) {
-            setIsAuthOpen(true);
+            goToLogin();
             return;
           }
           setSelectedRoundForVerify(null);
@@ -541,19 +553,13 @@ export default function App() {
         }}
         onOpenResponsibleGaming={() => {
           if (!user) {
-            setIsAuthOpen(true);
+            goToLogin();
           } else {
             setIsResponsibleGamingOpen(true);
           }
         }}
-        onOpenAdmin={() => {
-          if (!user || user.role !== 'admin') {
-            setIsAuthOpen(true);
-            return;
-          }
-          setIsAdminOpen(true);
-        }}
-        onOpenAuth={() => setIsAuthOpen(true)}
+        onOpenAdmin={() => navigate(ROUTES.admin)}
+        onOpenAuth={() => goToLogin()}
         onLogout={handleLogout}
       />
 
@@ -581,7 +587,7 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => setIsAuthOpen(true)}
+              onClick={() => goToLogin()}
               className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs shadow-md shadow-red-600/30 whitespace-nowrap transition active:scale-98"
             >
               Sign Up Now
@@ -614,11 +620,12 @@ export default function App() {
                   panelIndex={1}
                   currentRound={currentRound}
                   userBalance={activeBalanceCents}
+                  currency={user?.currency || 'USD'}
                   currentMultiplier={currentMultiplier}
                   userId={user?.uid || ''}
                   isAuthenticated={user !== null}
                   isRealMoney={effectivePlayMode === 'real'}
-                  onRequireAuth={() => setIsAuthOpen(true)}
+                  onRequireAuth={() => goToLogin()}
                   onPlaceBet={handlePlaceBet}
                   onCashout={handleCashout}
                   activeBet={panel1Bet}
@@ -632,8 +639,9 @@ export default function App() {
                   <CompactAllBetsPanel
                     currentRoundBets={roundBets}
                     myRecentBets={myRecentBets}
+                    viewerCurrency={user?.currency || 'USD'}
                     isAuthenticated={user !== null}
-                    onRequireAuth={() => setIsAuthOpen(true)}
+                    onRequireAuth={() => goToLogin()}
                   />
                 </div>
 
@@ -643,11 +651,12 @@ export default function App() {
                     panelIndex={2}
                     currentRound={currentRound}
                     userBalance={activeBalanceCents}
+                    currency={user?.currency || 'USD'}
                     currentMultiplier={currentMultiplier}
                     userId={user?.uid || ''}
                     isAuthenticated={user !== null}
                     isRealMoney={effectivePlayMode === 'real'}
-                    onRequireAuth={() => setIsAuthOpen(true)}
+                    onRequireAuth={() => goToLogin()}
                     onPlaceBet={handlePlaceBet}
                     onCashout={handleCashout}
                     activeBet={panel2Bet}
@@ -662,9 +671,10 @@ export default function App() {
             <LiveBetsPanel
               currentRoundBets={roundBets}
               myRecentBets={myRecentBets}
+              viewerCurrency={user?.currency || 'USD'}
               currentMultiplier={currentMultiplier}
               isAuthenticated={user !== null}
-              onRequireAuth={() => setIsAuthOpen(true)}
+              onRequireAuth={() => goToLogin()}
             />
           </div>
         </div>
@@ -691,9 +701,10 @@ export default function App() {
               <LiveBetsPanel
                 currentRoundBets={roundBets}
                 myRecentBets={myRecentBets}
+                viewerCurrency={user?.currency || 'USD'}
                 currentMultiplier={currentMultiplier}
                 isAuthenticated={user !== null}
-                onRequireAuth={() => setIsAuthOpen(true)}
+                onRequireAuth={() => goToLogin()}
               />
             </div>
           </div>
@@ -722,7 +733,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              if (!user) setIsAuthOpen(true);
+              if (!user) goToLogin();
               else setIsMobileLiveBetsOpen(true);
             }}
             className="flex flex-col items-center justify-center py-1 text-zinc-400 hover:text-zinc-200 active:scale-95 transition relative cursor-pointer"
@@ -740,7 +751,7 @@ export default function App() {
             type="button"
             onClick={() => {
               if (!user) {
-                setIsAuthOpen(true);
+                goToLogin();
               } else {
                 setIsMobileLiveBetsOpen(true);
               }
@@ -754,7 +765,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              if (!user) setIsAuthOpen(true);
+              if (!user) goToLogin();
               else setIsWalletOpen(true);
             }}
             className="flex flex-col items-center justify-center py-1 text-emerald-400 active:scale-95 transition cursor-pointer"
@@ -776,7 +787,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 if (!user) {
-                  setIsAuthOpen(true);
+                  goToLogin();
                   return;
                 }
                 setSelectedRoundForVerify(null);
@@ -789,7 +800,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                if (!user) setIsAuthOpen(true);
+                if (!user) goToLogin();
                 else setIsResponsibleGamingOpen(true);
               }}
               className="hover:text-zinc-300 transition"
@@ -799,7 +810,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                if (!user) setIsAuthOpen(true);
+                if (!user) goToLogin();
                 else setIsWalletOpen(true);
               }}
               className="hover:text-zinc-300 transition"
@@ -811,16 +822,6 @@ export default function App() {
       </footer>
 
       {/* Modals */}
-      <AuthModal
-        isOpen={!isRestoringSession && (!user || isAuthOpen)}
-        onClose={() => {
-          if (user) setIsAuthOpen(false);
-        }}
-        onAuthSuccess={handleAuthSuccess}
-        canDismiss={user !== null}
-        notice={authNotice}
-      />
-
       {user && (
         <WalletModal
           isOpen={isWalletOpen}
@@ -836,24 +837,11 @@ export default function App() {
 
       {user && (
         <ResponsibleGamblingModal
+          key={user.currency}
           isOpen={isResponsibleGamingOpen}
           onClose={() => setIsResponsibleGamingOpen(false)}
           user={user}
           onUpdateSettings={handleUpdateResponsibleGaming}
-        />
-      )}
-
-      {user && user.role === 'admin' && (
-        <AdminModal
-          isOpen={isAdminOpen}
-          onClose={() => setIsAdminOpen(false)}
-          authToken={authToken}
-          onRoundsUpdated={() => {
-            void fetchGameState();
-          }}
-          onUserRefresh={() => {
-            void fetchUserProfile();
-          }}
         />
       )}
 

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ShieldCheck, X } from 'lucide-react';
 import type { UserProfile } from '../types/game.ts';
+import { currencyConfig, formatMoney, parseAmountInput, toInputValue } from '../lib/currency.ts';
 
 interface ResponsibleGamblingModalProps {
   isOpen: boolean;
@@ -19,8 +20,9 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
   user,
   onUpdateSettings,
 }) => {
-  const [lossLimit, setLossLimit] = useState<string>(
-    String((user.dailyLossLimit || 50000) / 100)
+  const cfg = currencyConfig(user.currency);
+  const [lossLimit, setLossLimit] = useState<string>(() =>
+    toInputValue(user.dailyLossLimit ?? cfg.defaultDailyLoss, cfg.code)
   );
   const [excludeOption, setExcludeOption] = useState<number>(0);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -28,15 +30,23 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
 
   if (!isOpen) return null;
 
-  const adminDepositLimitDollars = ((user.dailyDepositLimit ?? 100000) / 100).toFixed(2);
-  const adminWithdrawLimitDollars = ((user.dailyWithdrawLimit ?? 50000) / 100).toFixed(2);
+  const adminDepositLimit = formatMoney(user.dailyDepositLimit ?? cfg.defaultDailyDeposit, cfg.code);
+  const adminWithdrawLimit = formatMoney(user.dailyWithdrawLimit ?? cfg.defaultDailyWithdraw, cfg.code);
+
+  const excludedUntilMs = user.selfExcludedUntil ? new Date(user.selfExcludedUntil).getTime() : 0;
+  const isSelfExcluded = excludedUntilMs > Date.now();
 
   const handleSave = async () => {
+    const lossLimitMajor = parseFloat(lossLimit);
+    if (!Number.isFinite(lossLimitMajor) || lossLimitMajor < 0) {
+      setSavedMsg('Enter a valid daily loss limit (0 or more).');
+      return;
+    }
     setIsSaving(true);
     setSavedMsg(null);
     try {
       await onUpdateSettings({
-        dailyLossLimit: Math.round(parseFloat(lossLimit) * 100),
+        dailyLossLimit: parseAmountInput(lossLimit, cfg.code),
         selfExcludeHours: excludeOption > 0 ? excludeOption : undefined,
       });
       setSavedMsg('Responsible gambling limits updated successfully.');
@@ -83,6 +93,13 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
             </span>
           </div>
 
+          {isSelfExcluded && (
+            <div className="p-3 bg-red-950/50 border border-red-700/60 rounded-xl text-red-300">
+              <span className="font-bold block">Self-exclusion active</span>
+              Betting and deposits are paused until {new Date(excludedUntilMs).toLocaleString()}.
+            </div>
+          )}
+
           {/* Admin-Managed Daily Deposit & Withdrawal Limits */}
           <div className="p-3.5 bg-zinc-950 border border-zinc-800 rounded-xl space-y-2">
             <div className="flex items-center justify-between">
@@ -95,13 +112,13 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
               <div className="p-2.5 rounded-lg bg-zinc-900 border border-zinc-800">
                 <span className="text-[10px] text-zinc-400 uppercase block">Daily Deposit Cap</span>
                 <span className="font-mono font-black text-emerald-400 text-sm">
-                  ${adminDepositLimitDollars}/day
+                  {adminDepositLimit}/day
                 </span>
               </div>
               <div className="p-2.5 rounded-lg bg-zinc-900 border border-zinc-800">
                 <span className="text-[10px] text-zinc-400 uppercase block">Daily Withdraw Cap</span>
                 <span className="font-mono font-black text-blue-400 text-sm">
-                  ${adminWithdrawLimitDollars}/day
+                  {adminWithdrawLimit}/day
                 </span>
               </div>
             </div>
@@ -110,10 +127,12 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
           {/* Daily Loss Limit */}
           <div>
             <label className="block text-zinc-400 font-semibold mb-1">
-              Daily Loss Limit ($)
+              Daily Loss Limit ({cfg.code})
             </label>
             <input
               type="number"
+              min="0"
+              step="1"
               value={lossLimit}
               onChange={(e) => setLossLimit(e.target.value)}
               className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl font-mono text-zinc-200 outline-none focus:border-blue-500"
@@ -136,7 +155,8 @@ export const ResponsibleGamblingModal: React.FC<ResponsibleGamblingModalProps> =
               <option value={720}>Cooling off for 30 Days</option>
             </select>
             <p className="text-[11px] text-zinc-500 mt-1">
-              During a cooling-off period, you cannot place bets on any round.
+              During a cooling-off period, you cannot place bets or make deposits. The loss limit applies
+              to real-money bets and resets daily at 00:00 UTC (set 0 to disable).
             </p>
           </div>
 
