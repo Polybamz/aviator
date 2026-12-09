@@ -3,6 +3,187 @@ import { getMultiplierAtTime } from '../lib/provably-fair.ts';
 import { sound } from '../lib/sound.ts';
 import type { RoundDoc } from '../types/game.ts';
 
+/** Distance from the jet's center to its engine nozzle, in jet units (nose points to +x). */
+const JET_NOZZLE_X = -41;
+
+/**
+ * Modern side-profile jet, nose pointing to +x, centered on (0, 0), ~84 units long.
+ * Drawn from simple layered shapes so it stays crisp at any scale.
+ */
+function drawJet(ctx: CanvasRenderingContext2D, t: number) {
+  // --- Afterburner flame (additive glow behind the nozzle) ---
+  const flicker = 0.85 + Math.sin(t * 47) * 0.08 + Math.sin(t * 29) * 0.07;
+  const flameLen = 30 * flicker;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const outer = ctx.createLinearGradient(JET_NOZZLE_X, 0, JET_NOZZLE_X - flameLen, 0);
+  outer.addColorStop(0, 'rgba(251, 146, 60, 0.95)');
+  outer.addColorStop(0.45, 'rgba(239, 68, 68, 0.55)');
+  outer.addColorStop(1, 'rgba(239, 68, 68, 0)');
+  ctx.fillStyle = outer;
+  ctx.beginPath();
+  ctx.moveTo(JET_NOZZLE_X, -4.5);
+  ctx.quadraticCurveTo(JET_NOZZLE_X - flameLen * 0.55, -5, JET_NOZZLE_X - flameLen, 0);
+  ctx.quadraticCurveTo(JET_NOZZLE_X - flameLen * 0.55, 5, JET_NOZZLE_X, 4.5);
+  ctx.closePath();
+  ctx.fill();
+  const core = ctx.createLinearGradient(JET_NOZZLE_X, 0, JET_NOZZLE_X - flameLen * 0.55, 0);
+  core.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+  core.addColorStop(0.4, 'rgba(165, 243, 252, 0.7)');
+  core.addColorStop(1, 'rgba(165, 243, 252, 0)');
+  ctx.fillStyle = core;
+  ctx.beginPath();
+  ctx.moveTo(JET_NOZZLE_X, -2.4);
+  ctx.quadraticCurveTo(JET_NOZZLE_X - flameLen * 0.3, -2.4, JET_NOZZLE_X - flameLen * 0.55, 0);
+  ctx.quadraticCurveTo(JET_NOZZLE_X - flameLen * 0.3, 2.4, JET_NOZZLE_X, 2.4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // --- Far wing (behind the fuselage, darker) ---
+  ctx.fillStyle = '#7f1d1d';
+  ctx.beginPath();
+  ctx.moveTo(6, -3);
+  ctx.lineTo(-14, -15);
+  ctx.lineTo(-20, -15);
+  ctx.lineTo(-12, -4);
+  ctx.closePath();
+  ctx.fill();
+
+  // --- Vertical tail fin ---
+  const finGrad = ctx.createLinearGradient(0, -26, 0, -6);
+  finGrad.addColorStop(0, '#991b1b');
+  finGrad.addColorStop(1, '#dc2626');
+  ctx.fillStyle = finGrad;
+  ctx.beginPath();
+  ctx.moveTo(-20, -6.5);
+  ctx.lineTo(-35, -25);
+  ctx.lineTo(-42, -25);
+  ctx.lineTo(-38, -5);
+  ctx.closePath();
+  ctx.fill();
+  // Fin accent
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.beginPath();
+  ctx.moveTo(-33.5, -22);
+  ctx.lineTo(-37, -22);
+  ctx.lineTo(-34, -17);
+  ctx.lineTo(-30.5, -17);
+  ctx.closePath();
+  ctx.fill();
+
+  // --- Fuselage ---
+  const bodyGrad = ctx.createLinearGradient(0, -9, 0, 8);
+  bodyGrad.addColorStop(0, '#fca5a5');
+  bodyGrad.addColorStop(0.25, '#ef4444');
+  bodyGrad.addColorStop(0.7, '#b91c1c');
+  bodyGrad.addColorStop(1, '#7f1d1d');
+  ctx.fillStyle = bodyGrad;
+  ctx.beginPath();
+  ctx.moveTo(44, 1.5); // nose tip
+  ctx.quadraticCurveTo(36, -6.5, 20, -7.5);
+  ctx.lineTo(-24, -7);
+  ctx.quadraticCurveTo(-34, -6.5, -40, -4.5); // tail cone top
+  ctx.lineTo(-40, 4.5); // nozzle face
+  ctx.quadraticCurveTo(-32, 7, -22, 7);
+  ctx.lineTo(16, 7);
+  ctx.quadraticCurveTo(36, 6.5, 44, 1.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Specular highlight along the spine
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(30, -5.2);
+  ctx.quadraticCurveTo(10, -6.4, -26, -5.6);
+  ctx.stroke();
+
+  // White livery stripe
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(38, 2.2);
+  ctx.lineTo(-36, 1.2);
+  ctx.stroke();
+
+  // Engine nozzle
+  const nozGrad = ctx.createLinearGradient(-44, 0, -38, 0);
+  nozGrad.addColorStop(0, '#18181b');
+  nozGrad.addColorStop(1, '#52525b');
+  ctx.fillStyle = nozGrad;
+  ctx.beginPath();
+  ctx.roundRect(-43.5, -4.8, 5, 9.6, 1.5);
+  ctx.fill();
+
+  // --- Cockpit canopy (tinted glass with reflection) ---
+  const glass = ctx.createLinearGradient(0, -15, 0, -6);
+  glass.addColorStop(0, '#a5f3fc');
+  glass.addColorStop(0.5, '#0891b2');
+  glass.addColorStop(1, '#0c1a2b');
+  ctx.fillStyle = glass;
+  ctx.beginPath();
+  ctx.moveTo(29, -6);
+  ctx.quadraticCurveTo(16, -17, 0, -7.2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(22, -9.5);
+  ctx.quadraticCurveTo(16, -12.8, 9, -11);
+  ctx.stroke();
+
+  // --- Near wing (in front of the fuselage) ---
+  const wingGrad = ctx.createLinearGradient(0, 2, 0, 19);
+  wingGrad.addColorStop(0, '#ef4444');
+  wingGrad.addColorStop(1, '#991b1b');
+  ctx.fillStyle = wingGrad;
+  ctx.beginPath();
+  ctx.moveTo(10, 3);
+  ctx.lineTo(-17, 18.5);
+  ctx.lineTo(-25, 18.5);
+  ctx.lineTo(-15, 3.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(10, 3);
+  ctx.lineTo(-17, 18.5);
+  ctx.stroke();
+
+  // Horizontal stabilizer
+  ctx.fillStyle = '#b91c1c';
+  ctx.beginPath();
+  ctx.moveTo(-27, 2.5);
+  ctx.lineTo(-38, 10);
+  ctx.lineTo(-43, 10);
+  ctx.lineTo(-38, 2.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // --- Navigation lights (blinking) ---
+  const blinkOn = Math.floor(t * 1.6) % 2 === 0;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  if (blinkOn) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+    ctx.shadowColor = '#ffffff';
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.arc(-41.5, -25, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(74, 222, 128, 0.95)';
+  ctx.shadowColor = '#4ade80';
+  ctx.shadowBlur = 8;
+  ctx.beginPath();
+  ctx.arc(-23.5, 18.5, 1.4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
 interface FlightCanvasProps {
   currentRound: RoundDoc | null;
   serverTimeOffset: number; // serverTime - localClientTime
@@ -241,16 +422,26 @@ export const FlightCanvas: React.FC<FlightCanvasProps> = ({
         ctx.stroke();
         ctx.restore();
 
-        // Generate fiery jet exhaust particles
+        // Jet pose: tangent of the curve, size scaled to the canvas, gentle hover bob
+        const angle = Math.atan2(currentY - cpY, currentX - cpX) * 0.5 - 0.2;
+        const jetScale = Math.max(0.75, Math.min(1.15, width / 720));
+        const timeSec = performance.now() / 1000;
+        const jetX = currentX;
+        const jetY = currentY + Math.sin(timeSec * 3.2) * 1.6;
+
+        // Exhaust: embers and fading vapor leaving the engine nozzle
+        const nozzleX = jetX + Math.cos(angle) * (JET_NOZZLE_X - 4) * jetScale;
+        const nozzleY = jetY + Math.sin(angle) * (JET_NOZZLE_X - 4) * jetScale;
         for (let p = 0; p < 3; p++) {
+          const isVapor = Math.random() > 0.55;
           exhaustParticles.push({
-            x: currentX - 15,
-            y: currentY + 5,
-            vx: -3 - Math.random() * 4,
-            vy: 1 - Math.random() * 2,
+            x: nozzleX,
+            y: nozzleY,
+            vx: -2.5 - Math.random() * 3.5,
+            vy: 0.6 - Math.random() * 1.2,
             life: 0,
-            maxLife: 20 + Math.random() * 15,
-            color: Math.random() > 0.4 ? '#f59e0b' : '#ef4444',
+            maxLife: isVapor ? 30 + Math.random() * 20 : 14 + Math.random() * 12,
+            color: isVapor ? '#cbd5e1' : Math.random() > 0.4 ? '#fb923c' : '#ef4444',
           });
         }
 
@@ -269,49 +460,31 @@ export const FlightCanvas: React.FC<FlightCanvasProps> = ({
 
           ctx.save();
           ctx.fillStyle = ep.color;
-          ctx.globalAlpha = alpha;
+          const isVapor = ep.color === '#cbd5e1';
+          ctx.globalAlpha = isVapor ? alpha * 0.22 : alpha;
           ctx.beginPath();
-          ctx.arc(ep.x, ep.y, 2.5 * alpha, 0, Math.PI * 2);
+          // Vapor puffs grow as they fade; embers shrink
+          const r = isVapor ? 2 + (1 - alpha) * 7 : 2.4 * alpha;
+          ctx.arc(ep.x, ep.y, r * jetScale, 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
         }
 
-        // Tangent angle of curve for plane orientation
-        const angle = Math.atan2(currentY - cpY, currentX - cpX) * 0.5 - 0.2;
-
-        // Draw Stylized Red Aviator Jet
+        // Soft red glow under the jet
         ctx.save();
-        ctx.translate(currentX, currentY);
+        const halo = ctx.createRadialGradient(jetX, jetY, 0, jetX, jetY, 60 * jetScale);
+        halo.addColorStop(0, 'rgba(239, 68, 68, 0.22)');
+        halo.addColorStop(1, 'rgba(239, 68, 68, 0)');
+        ctx.fillStyle = halo;
+        ctx.fillRect(jetX - 60 * jetScale, jetY - 60 * jetScale, 120 * jetScale, 120 * jetScale);
+        ctx.restore();
+
+        // Modern jet
+        ctx.save();
+        ctx.translate(jetX, jetY);
         ctx.rotate(angle);
-
-        // Jet fuselage
-        ctx.shadowColor = '#f87171';
-        ctx.shadowBlur = 10;
-        ctx.fillStyle = '#dc2626';
-
-        // Streamlined plane body
-        ctx.beginPath();
-        ctx.moveTo(35, 0); // Nose
-        ctx.lineTo(-25, -12); // Left wing root
-        ctx.lineTo(-35, -28); // Left wing tip
-        ctx.lineTo(-22, -8);
-        ctx.lineTo(-38, -6);
-        ctx.lineTo(-44, -16); // Tail wing
-        ctx.lineTo(-42, 0);
-        ctx.lineTo(-44, 16);
-        ctx.lineTo(-38, 6);
-        ctx.lineTo(-22, 8);
-        ctx.lineTo(-35, 28); // Right wing tip
-        ctx.lineTo(-25, 12);
-        ctx.closePath();
-        ctx.fill();
-
-        // Cockpit canopy glow
-        ctx.fillStyle = '#67e8f9';
-        ctx.beginPath();
-        ctx.ellipse(8, 0, 10, 4, 0, 0, Math.PI * 2);
-        ctx.fill();
-
+        ctx.scale(jetScale, jetScale);
+        drawJet(ctx, timeSec);
         ctx.restore();
 
         // Center Live Multiplier Counter (Responsive Font Size)
